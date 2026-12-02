@@ -1,10 +1,17 @@
 import numpy as np
+from mgcp.utils.tail_decode import find_min_distance_row
+from mgcp.utils.marker_search import order_near, combine_patterns
 from reedsolo import RSCodec
 import reedsolo
 import math
 from .CalculateProbasDNA import CalculateProbas
 
-def MGCP_Decode_DNA_p1(y, n, l, N, K, c1, c2, q, maxSize, P0, Pd, Pi, Ps, codebook, dmin):
+def MGCP_Decode_DNA_p1(y, n, l, N, K, c1, c2, q, maxSize, P0, Pd, Pi, Ps, codebook, dmin,
+                       check_parity_mode="protected"):
+    if check_parity_mode == "unprotected":
+        return _MGCP_Decode_DNA_p1_unprotected(y, n, l, N, K, c1, c2, q, maxSize, P0, Pd, Pi, Ps)
+    if c2 != 1:
+        raise ValueError("c2 (number of check parities) other than 1 requires check_parity_mode='unprotected'.")
     # Initializations
     uhat = None
     delta = len(y) - n
@@ -74,6 +81,7 @@ def MGCP_Decode_DNA_p1(y, n, l, N, K, c1, c2, q, maxSize, P0, Pd, Pi, Ps, codebo
     d1 = d
     
     # Phase 1: Quick Check
+    errs = 0   # fix: an errs = -1 left by the fast check rejected every phase-1 candidate
     lengths = np.ones(K + c1, dtype=int) * (l // 2 + 2)
     lengths = lengths + d
     Y = divide_vector_dna(yE, lengths, 2)
@@ -148,7 +156,7 @@ def MGCP_Decode_DNA_p1(y, n, l, N, K, c1, c2, q, maxSize, P0, Pd, Pi, Ps, codebo
         all_sub_deletion_patterns1.append(sub_deletion_patterns)
 
     # Generate all combinations of sub-deletion patterns from different cells
-    final_sub_deletion_patterns1 = generate_combinations(all_sub_deletion_patterns1, l, maxSize*10)
+    final_sub_deletion_patterns1 = generate_combinations(all_sub_deletion_patterns1, l, maxSize)
     size_sub += len(final_sub_deletion_patterns1)
 
     # Check all patterns generated after local apportionment
@@ -349,7 +357,8 @@ def generate_sub_deletion_patterns1(expanded_pattern, partial_pattern):
 
     # Combine cluster patterns
     sub_deletion_patterns = combine_cluster_patterns(cluster_patterns, v, expanded_pattern)
-    return np.unique(sub_deletion_patterns, axis=0)
+    # Closest to the trellis estimate first
+    return order_near(np.unique(sub_deletion_patterns, axis=0), partial_pattern)
 
 
 def generate_cluster_patterns1(total_edits, cluster_length, expanded_cluster):
@@ -380,7 +389,7 @@ def partition_with_limit1(total_edits, cluster_length, deletion=False):
         for combination in combinations_with_replacement(range(cluster_length), total_edits):
             pattern = np.zeros(cluster_length, dtype=int)
             for pos in combination:
-                pattern[pos] = -1  # Mark deletions with -1
+                pattern[pos] -= 1  # each deletion counts (several can fall in one block)
             partitions.append(pattern)
     else:  # Handle insertions (positive edits)
         for combination in combinations_with_replacement(range(cluster_length), total_edits):
@@ -415,30 +424,9 @@ def combine_cluster_patterns(cluster_patterns, v, expanded_pattern):
     return combined_patterns
 
 def generate_combinations(all_sets, l, limit=None):
-    b = l + 4
-    num_sets = len(all_sets)
-    combinations = []
+    """Combinations of one candidate per cluster with entries <= l + 4, up to limit (depth-first)."""
+    return combine_patterns(all_sets, l + 4, limit)
 
-    def rec(stack, i):
-        # Use outer-scope 'combinations' and 'limit'
-        if limit is not None and len(combinations) >= limit:
-            return                                # hard stop
-
-        if i == num_sets:
-            if not stack:
-                return
-            s = np.sum(np.vstack(stack), axis=0)
-            if np.all(s <= b):
-                combinations.append(s)
-            return
-
-        for pat in all_sets[i]:
-            if limit is not None and len(combinations) >= limit:
-                break                             # early exit
-            rec(stack + [pat], i + 1)
-
-    rec([], 0)
-    return combinations
 
 # DNA to binary conversion
 def dna_to_binary(dna_seq):
@@ -493,8 +481,13 @@ def check_pattern(yE, d, K, c1, c2, l, q, Par, rsDecoder, rsEncoder, flag, N):
     """
     Function to perform the quick check on a given pattern `d`.
     """
+    if np.count_nonzero(d) > c1:          # more erasures than guess parities
+        return None, False
+    errs = 0  # fix: was unassigned when mismatches <= c1 // 2 (UnboundLocalError)
     lengths = np.ones(K + c1, dtype=int) * (l // 2 + 2)
     lengths += d
+    if np.any(lengths < 0):               # a block cannot have negative length
+        return None, False
     Y = divide_vector_dna(yE, lengths, 2)
 
     if Y:
@@ -512,7 +505,9 @@ def check_pattern(yE, d, K, c1, c2, l, q, Par, rsDecoder, rsEncoder, flag, N):
             if Uhat:                
                 Xhat = list(rsEncoder.encode(Uhat))
                 
-                mismatches = sum(Xhat[i] != Y[i] for i in non_zero_positions)
+                # fix: count mismatches over the NON-erased positions (was: over the erased ones)
+                erased = set(non_zero_positions)
+                mismatches = sum(Xhat[i] != Y[i] for i in range(len(Y)) if i not in erased)
                 if mismatches > c1 // 2:
                     errs = -1
 
@@ -524,13 +519,21 @@ def check_pattern(yE, d, K, c1, c2, l, q, Par, rsDecoder, rsEncoder, flag, N):
 
 def find_min_levenshtein_row(A, v, d_min):
     """
-    A: iterable of m rows (strings of DNA bases), each row length n_check
-    v: DNA string of length n_check
-    Returns (min_index_1based, min_distance)
+    A: codebook rows, each of length n_check; v: received tail.
+    Returns (index, distance) of the first row within (d_min - 1) // 2 of v (Levenshtein distance), or
+    else of the first row at minimum distance. Computed for all rows at once
+    (mgcp.utils.tail_decode); same result as scanning the rows in order.
     """
+    if len(v) == 0:
+        return _find_min_levenshtein_row_scan(A, v, d_min)
+    return find_min_distance_row(A, v, d_min, suffix=False)
+
+
+def _find_min_levenshtein_row_scan(A, v, d_min):
+    """Original row-by-row scan (kept for the empty-tail edge case)."""
     min_dist = float('inf')
     min_idx = -1
-    for i, row in enumerate(A):  
+    for i, row in enumerate(A):
         d = levenshtein(row, v)
         if d < min_dist:
             min_dist = d
@@ -556,3 +559,133 @@ def levenshtein(a, b):
                           D[i, j-1] + 1,     # insertion
                           D[i-1, j-1] + cost) # substitution
     return D[m, n]
+
+
+# ============================================================
+#   Unprotected check-parity mode (check symbol sent in the stream)
+# ============================================================
+
+def _rs_check_unprotected(Y, erasures, c1, q, l, rsDecoder, rsEncoder):
+    """Errors-and-erasures RS decoding with all c1+c2 parities, accepted only if at most
+    floor((c1 - e)/2) non-erased symbols were corrected (e = number of erasures). The remaining
+    c2 parities are thereby used only for detection, never for correction.
+    Returns (uhat_bits or None, number_of_corrected_symbols or None)."""
+    e = len(erasures)
+    if e > c1:
+        return None, None
+    Y = [0 if value > q - 1 else value for value in Y]
+    try:
+        Uhat = list(rsDecoder.decode(Y, erase_pos=list(erasures) if e else None)[0])
+    except reedsolo.ReedSolomonError:
+        return None, None
+    Xhat = list(rsEncoder.encode(Uhat))
+    erased = set(erasures)
+    mismatches = sum(1 for i in range(len(Y)) if i not in erased and Xhat[i] != Y[i])
+    if mismatches > (c1 - e) // 2:
+        return None, mismatches
+    uhat_blocks = decimal_to_binary_blocks(Uhat, l)
+    return [int(bit) for block in uhat_blocks for bit in block], mismatches
+
+
+def _apportionment_patterns(d, v, l, maxSize):
+    """Phase-2 candidate offset patterns, generated exactly as in the protected decoder."""
+    consecutive_sequences = []
+    current_sequence = []
+    for i in range(len(d)):
+        if d[i] != 0:
+            current_sequence.append(i)
+        elif current_sequence:
+            consecutive_sequences.append(current_sequence)
+            current_sequence = []
+    if current_sequence:
+        consecutive_sequences.append(current_sequence)
+
+    partial_patterns = []
+    for current_sequence in consecutive_sequences:
+        partial = np.zeros(len(d))
+        partial[current_sequence] = np.take(d, current_sequence)
+        partial_patterns.append(partial)
+
+    expanded_patterns = [expand_deletion_pattern1(p, v) for p in partial_patterns]
+
+    all_sets = []
+    for idx, expanded in enumerate(expanded_patterns):
+        if np.all(sum(expanded) == 0):
+            continue
+        all_sets.append(generate_sub_deletion_patterns1(expanded, partial_patterns[idx]))
+
+    return generate_combinations(all_sets, l, maxSize)
+
+
+def _divide_vector_last_unmarked(x, lengths, marker_size, num_marked):
+    """Split x into parts; the first num_marked parts end with a marker (removed), the last
+    part (the in-stream check symbol) has no marker."""
+    Y = []
+    start_idx = 0
+    for i in range(len(lengths)):
+        end_idx = start_idx + int(lengths[i])
+        part = x[start_idx:end_idx - marker_size] if i < num_marked else x[start_idx:end_idx]
+        if not part:
+            Y.append(0)
+        else:
+            bits = dna_to_binary(part)
+            Y.append(int("".join(map(str, bits)), 2))
+        start_idx = end_idx
+    return Y
+
+
+def _MGCP_Decode_DNA_p1_unprotected(y, n, l, N, K, c1, c2, q, maxSize, P0, Pd, Pi, Ps):
+    """MGC+ DNA decoder, marker period 1, unprotected check parity: the c2 check symbols are
+    blocks K+c1 .. K+c1+c2-1 of the stream, marked like the other blocks except the final block,
+    which the end of the sequence anchors. The marker trellis covers every marked block; the final block's offset is the total offset minus the trellis
+    estimates.
+    Acceptance: RS decoding with all c1+c2 parities and at most floor((c1-e)/2) corrected symbols."""
+    rsEncoder = RSCodec((c1 + c2), c_exp=l)
+    rsDecoder = RSCodec((c1 + c2), c_exp=l)
+    delta = len(y) - n
+    markerSize = 2
+    block = l // 2
+    num_marked = K + c1 + c2 - 1          # every block but the final one carries a marker
+    nominal = [block + markerSize] * num_marked
+    size_sub = 0
+    final_patterns = []
+
+    def try_pattern(dm):
+        dm = [int(v) for v in dm]
+        d_last = delta - sum(dm)          # final block: total offset minus the marked blocks
+        lengths = [nominal[i] + dm[i] for i in range(num_marked)] + [block + d_last]
+        if any(L < 0 for L in lengths):
+            return None
+        Y = _divide_vector_last_unmarked(y, lengths, markerSize, num_marked)
+        erasures = [i for i, v in enumerate(dm + [d_last]) if v != 0]
+        uhat, _ = _rs_check_unprotected(Y, erasures, c1, q, l, rsDecoder, rsEncoder)
+        return uhat
+
+    # Fast check
+    if delta == 0:
+        size_sub += 1
+        uhat = try_pattern([0] * num_marked)
+        if uhat is not None:
+            return uhat, size_sub, [], []
+
+    # Marker trellis over all marked blocks (data, guess-parity and check blocks)
+    d = deletion_error_location(y, K, delta, l, markerSize, c1 + c2 - 1, P0, Pd, Pi, Ps)
+
+    # Phase 1: quick check
+    size_sub += 1
+    uhat = try_pattern(d)
+    if uhat is not None:
+        return uhat, size_sub, [], d
+
+    # Phase 2: local apportionment
+    final_patterns = _apportionment_patterns(d, num_marked, l, maxSize)
+    size_sub += len(final_patterns)
+    for pattern_idx in range(min(len(final_patterns), maxSize)):
+        d2 = final_patterns[pattern_idx].astype(int).tolist()
+        if not d2:
+            continue
+        uhat = try_pattern(d2)
+        if uhat is not None:
+            return uhat, size_sub, final_patterns, d2
+
+    return None, size_sub, final_patterns, d

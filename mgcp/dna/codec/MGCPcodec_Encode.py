@@ -1,4 +1,5 @@
 import os
+from mgcp.utils.parallel import available_cpu_count
 import numpy as np
 from reedsolo import RSCodec
 import math
@@ -10,12 +11,15 @@ from tqdm import tqdm
 from mgcp.dna.MGCP_Encode_DNA_p2 import MGCP_Encode_DNA_p2
 from mgcp.dna.GCP_Encode_DNA import GCP_Encode_DNA_brute
 from mgcp.utils.loader import load_codebook_dna
+from mgcp.utils.compat import resolve_renamed
 from mgcp.dna.codec.multipacket_utils import (
     split_file_into_packets,
     FILTERED_CANDIDATE_POOL_SIZE,
     plan_packetization_by_rate,
     maximize_outer_redundancy_for_filtered_packets,
 )
+
+CHECK_PARITY_MODES = ("protected", "unprotected")
 
 def binary_to_dna(binary_message):
     dna_map = {'00': 'A', '01': 'T', '10': 'C', '11': 'G'}
@@ -73,13 +77,16 @@ def _encode_packet_task(args):
         k,
         l_out,
         l_in,
-        inner_redundancy,
+        inner_guess_parities,
         filtered,
         seed,
         codebook,
         subset_idx,
         useMarker,
+        *rest,
     ) = args
+    check_parity_mode = rest[0] if rest else "protected"
+    inner_check_parities = rest[1] if len(rest) > 1 else 1
 
     total_needed = M_packet * k
     pad_size = total_needed - packet_bits.size
@@ -106,7 +113,7 @@ def _encode_packet_task(args):
     K = None
     q = None
 
-    if inner_redundancy == 0:
+    if inner_guess_parities == 0:
         for idx, row in enumerate(u_outer):
             if filtered:
                 idx_bits = int_to_bits(subset_idx[idx], l_out)
@@ -133,9 +140,13 @@ def _encode_packet_task(args):
             row_with_prefix = np.concatenate([strand_prefix, row])
 
             if useMarker:
-                x, n, N, K, q, _, _ = MGCP_Encode_DNA_p2(row_with_prefix, l_in, inner_redundancy, codebook)
+                x, n, N, K, q, _, _ = MGCP_Encode_DNA_p2(row_with_prefix, l_in, inner_guess_parities, codebook,
+                                                         check_parity_mode=check_parity_mode,
+                                                         c2=inner_check_parities)
             else:
-                x, n, N, K, q, _, _ = GCP_Encode_DNA_brute(row_with_prefix, l_in, inner_redundancy, codebook)
+                x, n, N, K, q, _, _ = GCP_Encode_DNA_brute(row_with_prefix, l_in, inner_guess_parities, codebook,
+                                                           check_parity_mode=check_parity_mode,
+                                                           c2=inner_check_parities)
 
             encoded_strands_packet.append(x)
 
@@ -214,22 +225,37 @@ def Outer_Encode_grs(u, l, subset_idx=None, fcr=0, prim=None, C=None):
     final_binary_matrix = np.array(final_binary_matrix)
     return final_binary_matrix
 
-def calculate_best_k(max_length, c1, useMarker, l_in=8, l_out=16):
+def calculate_best_k(max_length, c1, useMarker, l_in=8, l_out=16, check_parity_mode="protected",
+                     prefix_bits=16, c2=1):
     """
     Finds the best k (multiple of l_out) for a target oligo length.
     Returns (best_k, estimated_length).
+    check_parity_mode: "protected" ends each oligo with the 24-bit check-parity codebook word;
+    "unprotected" keeps c2 ordinary l_in-bit check blocks in the stream instead, marked like the
+    other blocks (with markers, no marker follows the final block).
+    prefix_bits: ID bits encoded in front of the k data bits (16-bit strand ID; 32 in multi-packet
+    mode, where the 16-bit packet ID comes first). With markers, the prefix blocks are marked
+    like the data blocks, so they count towards the marker total.
+    c2: number of inner check parities (only differs from 1 in unprotected mode).
+    Candidates whose inner Reed-Solomon codeword (prefix + data blocks + c1 + c2) would exceed
+    2^l_in - 1 symbols are skipped (only reached for oligos of roughly 1,300 nt and more).
     """
+    tail_bits = 24 if check_parity_mode == "protected" else c2 * l_in
     if l_in > 8:
         raise ValueError(f"Invalid l_in={l_in}. It must not exceed 8.")
 
     def calc_length(k, c1):
-        if c1 != 0:
+        if c1 == 0:
+            return (prefix_bits + k) / 2
+        if check_parity_mode == "protected":
             if useMarker:
-                return (16 + 4 + k + ((k * 4) / (2 * l_in)) + c1 * l_in + (c1 / 2) * 4 + 24) / 2
-            else:
-                return (16 + k + 24 + c1 * l_in) / 2
-        else:
-            return (16 + k) / 2
+                return (prefix_bits + ((prefix_bits * 4) / (2 * l_in)) + k + ((k * 4) / (2 * l_in)) + c1 * l_in + (c1 / 2) * 4 + tail_bits) / 2
+            return (prefix_bits + k + tail_bits + c1 * l_in) / 2
+        # Unprotected: prefix, data, guess-parity and check blocks all in the stream. With markers
+        # (period 2), a 4-bit (2-nt) marker follows every 2nd block except after the final block.
+        num_blocks = -(-(prefix_bits + k) // l_in) + c1 + c2
+        markers = (num_blocks - 1) // 2 if useMarker else 0
+        return (num_blocks * l_in + markers * 4) / 2
 
     best_k = None
     best_diff = float("inf")
@@ -237,6 +263,8 @@ def calculate_best_k(max_length, c1, useMarker, l_in=8, l_out=16):
 
     for candidate_k in range(l_out, 20000, l_out):
         num_blocks = candidate_k // l_in
+        if c1 != 0 and (prefix_bits + candidate_k) // l_in + c1 + c2 > 2 ** l_in - 1:
+            break
         if useMarker and c1 != 0:
             total = num_blocks + c1
             if total % 2 != 0:
@@ -259,7 +287,8 @@ def calculate_best_k(max_length, c1, useMarker, l_in=8, l_out=16):
 
     return best_k, int(best_len)
 
-def _get_actual_oligo_length(k, l_in, l_out, inner_redundancy, useMarker, is_multipacket, codebook):
+def _get_actual_oligo_length(k, l_in, l_out, inner_guess_parities, useMarker, is_multipacket, codebook,
+                             check_parity_mode="protected", inner_check_parities=1):
     """
     Test-encode one example DNA sequence to get the ACTUAL oligo length (not estimated).
     """
@@ -268,19 +297,24 @@ def _get_actual_oligo_length(k, l_in, l_out, inner_redundancy, useMarker, is_mul
     else:
         test_input = np.zeros(l_out + k, dtype=int)
 
-    if inner_redundancy == 0:
+    if inner_guess_parities == 0:
         dna = binary_to_dna(test_input)
         return len(dna)
     else:
         if useMarker:
-            _, actual_n, _, _, _, _, _ = MGCP_Encode_DNA_p2(test_input, l_in, inner_redundancy, codebook)
+            _, actual_n, _, _, _, _, _ = MGCP_Encode_DNA_p2(test_input, l_in, inner_guess_parities, codebook,
+                                                            check_parity_mode=check_parity_mode,
+                                                            c2=inner_check_parities)
         else:
-            _, actual_n, _, _, _, _, _ = GCP_Encode_DNA_brute(test_input, l_in, inner_redundancy, codebook)
+            _, actual_n, _, _, _, _, _ = GCP_Encode_DNA_brute(test_input, l_in, inner_guess_parities, codebook,
+                                                              check_parity_mode=check_parity_mode,
+                                                              c2=inner_check_parities)
         return actual_n
 
 
-def _resolve_k_and_multipacket(bits_size, max_length, inner_redundancy, useMarker,
-                                outer_rate, max_seqs_per_packet, l_in, l_out):
+def _resolve_k_and_multipacket(bits_size, max_length, inner_guess_parities, useMarker,
+                                outer_rate, max_seqs_per_packet, l_in, l_out,
+                                check_parity_mode="protected", inner_check_parities=1):
     """
     Determine k and is_multipacket in a single consistent pass (fixes bug #1).
 
@@ -305,7 +339,11 @@ def _resolve_k_and_multipacket(bits_size, max_length, inner_redundancy, useMarke
             f"max_length={max_length} is too small for multipacket encoding "
             f"(need at least 28; {reserved_nt} NTs are reserved for the packet ID)"
         )
-    k_multi, _ = calculate_best_k(effective_max_length, inner_redundancy, useMarker, l_in, l_out)
+    # Multi-packet strands carry the 16-bit packet ID in front of the strand ID. Count it as
+    # part of the prefix rather than subtracting a fixed 8 NTs: with markers its two blocks also
+    # add a marker, which the fixed reservation missed (oligos could exceed max_length by 2 NTs).
+    k_multi, _ = calculate_best_k(max_length, inner_guess_parities, useMarker, l_in, l_out, check_parity_mode,
+                                  prefix_bits=16 + l_out, c2=inner_check_parities)
 
     M_multi = math.ceil(bits_size / k_multi)
     packet_plan, _ = plan_packetization_by_rate(M_multi, outer_rate, max_seqs_per_packet)
@@ -314,7 +352,8 @@ def _resolve_k_and_multipacket(bits_size, max_length, inner_redundancy, useMarke
     if is_multipacket:
         k = k_multi
     else:
-        k_single, _ = calculate_best_k(max_length, inner_redundancy, useMarker, l_in, l_out)
+        k_single, _ = calculate_best_k(max_length, inner_guess_parities, useMarker, l_in, l_out, check_parity_mode,
+                                       prefix_bits=l_out, c2=inner_check_parities)
         M_single = math.ceil(bits_size / k_single)
         packet_plan_single, _ = plan_packetization_by_rate(M_single, outer_rate, max_seqs_per_packet)
         if len(packet_plan_single) == 1:
@@ -325,9 +364,9 @@ def _resolve_k_and_multipacket(bits_size, max_length, inner_redundancy, useMarke
 
     return k, is_multipacket
 
-def encode(file_name, max_length, inner_redundancy, outer_rate, input_path=None,
+def encode(file_name, max_length, inner_guess_parities=None, outer_rate=None, input_path=None,
            useMarker=True, filtered=False, seed=123456, max_seqs_per_packet=None,
-           processes=None):
+           processes=None, check_parity_mode="protected", inner_check_parities=1, *, inner_redundancy=None):
     
     """
     Encode a binary file into DNA sequences using DNA-MGC+ codec with multi-packet support.
@@ -348,7 +387,8 @@ def encode(file_name, max_length, inner_redundancy, outer_rate, input_path=None,
         file_name (str): Name of the input file to encode (e.g., "data.bin").
         input_path (str or Path, optional): Folder where the file is located. Defaults to cwd.
         max_length (int): Max length of each oligo.
-        inner_redundancy (int): Inner redundancy parameter (same for all packets).
+        inner_guess_parities (int): Number of guess parities of the inner MGC+ code (same for all
+                                    packets). 0 disables the inner code.
         outer_rate (float): Outer code rate (e.g., 0.9 means 90% of sequences are
                            information sequences, 10% are redundancy). Must be in (0, 1).
         useMarker (bool): Use marker-based encoding.
@@ -357,12 +397,24 @@ def encode(file_name, max_length, inner_redundancy, outer_rate, input_path=None,
         seed (int): Random seed for reproducibility.
         max_seqs_per_packet (int, optional): Maximum DNA sequences per packet after outer encoding.
                                                 Defaults to 2^12 (4096).
-        processes (int, optional): Number of worker processes to parallelize packet encoding.
+        processes (int, optional): Number of worker processes to parallelize packet encoding
+                                   (default: all available CPU cores).
                                    Defaults to CPU count.
+        check_parity_mode (str, optional): Inner-code check-parity layout, "protected" (default)
+                                   or "unprotected". Stored in encoding_params.json and used by the
+                                   decoder.
+        inner_check_parities (int, optional): Number of check parities of the inner code (default 1).
+                                   Values other than 1 require check_parity_mode="unprotected" and an
+                                   inner code (inner_guess_parities > 0).
+        inner_redundancy (int, optional): Deprecated alias of inner_guess_parities.
     """
         
+    inner_guess_parities = resolve_renamed(inner_guess_parities, inner_redundancy,
+                                           "inner_guess_parities", "inner_redundancy", "encode")
+    if outer_rate is None:
+        raise TypeError("encode() missing required argument: 'outer_rate'")
     if processes is None:
-        processes = max(1, os.cpu_count() or 1)
+        processes = available_cpu_count()
 
     l_in = 8
     l_out = 16
@@ -372,6 +424,17 @@ def encode(file_name, max_length, inner_redundancy, outer_rate, input_path=None,
 
     if not (0 < outer_rate < 1):
         raise ValueError(f"outer_rate must be in (0, 1), got {outer_rate}")
+    if check_parity_mode not in CHECK_PARITY_MODES:
+        raise ValueError(f"Invalid check_parity_mode={check_parity_mode!r}. Must be one of {CHECK_PARITY_MODES}.")
+    if isinstance(inner_check_parities, bool) or not isinstance(inner_check_parities, int) or inner_check_parities < 1:
+        raise ValueError(f"Invalid inner_check_parities={inner_check_parities!r}. It must be an integer >= 1.")
+    if inner_check_parities != 1:
+        if check_parity_mode != "unprotected":
+            raise ValueError("inner_check_parities can only be changed with check_parity_mode='unprotected'; "
+                             "protected mode always uses 1 check parity.")
+        if inner_guess_parities == 0:
+            raise ValueError("inner_check_parities only applies when the inner code is used "
+                             "(inner_guess_parities > 0).")
 
     if input_path is None:
         input_path = Path.cwd()
@@ -395,15 +458,18 @@ def encode(file_name, max_length, inner_redundancy, outer_rate, input_path=None,
     k, is_multipacket = _resolve_k_and_multipacket(
         bits_size=bits.size,
         max_length=max_length,
-        inner_redundancy=inner_redundancy,
+        inner_guess_parities=inner_guess_parities,
         useMarker=useMarker,
         outer_rate=outer_rate,
         max_seqs_per_packet=max_seqs_per_packet,
         l_in=l_in,
         l_out=l_out,
+        check_parity_mode=check_parity_mode,
+        inner_check_parities=inner_check_parities,
     )
 
-    actual_n = _get_actual_oligo_length(k, l_in, l_out, inner_redundancy, useMarker, is_multipacket, codebook)
+    actual_n = _get_actual_oligo_length(k, l_in, l_out, inner_guess_parities, useMarker, is_multipacket, codebook,
+                                        check_parity_mode, inner_check_parities)
     print(f"Information bits length k = {k}b, oligo length = {actual_n} NTs")
 
     M = math.ceil(bits.size / k)
@@ -486,12 +552,14 @@ def encode(file_name, max_length, inner_redundancy, outer_rate, input_path=None,
                 k,
                 l_out,
                 l_in,
-                inner_redundancy,
+                inner_guess_parities,
                 filtered,
                 seed,
                 codebook,
                 subset_idx,
                 useMarker,
+                check_parity_mode,
+                inner_check_parities,
             )
         )
 
@@ -537,13 +605,16 @@ def encode(file_name, max_length, inner_redundancy, outer_rate, input_path=None,
             "q": q_global,
             "l_out": l_out,
             "l_in": l_in,
-            "inner_redundancy": inner_redundancy,
+            "inner_guess_parities": inner_guess_parities,
+            "inner_redundancy": inner_guess_parities,  # old key, kept so older versions can read the file
             "outer_rate": float(outer_rate),
             "original_extension": file_extension,
             "useMarker": useMarker,
             "filtered": filtered,
             "filtered_candidate_pool_size": FILTERED_CANDIDATE_POOL_SIZE if filtered else None,
             "packet_id_bits": 16 if is_multipacket else 0,
+            "check_parity_mode": check_parity_mode,
+            "inner_check_parities": inner_check_parities,
         },
     }
 

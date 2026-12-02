@@ -1,8 +1,15 @@
 import numpy as np
+from mgcp.utils.tail_decode import find_min_distance_row
 from reedsolo import RSCodec
 import reedsolo
 
-def GCP_Decode_DNA_brute(y, n, k, l, N, K, c1, q, len_last, lim, P2, codebook_DNA, d_min, opt = False):
+def GCP_Decode_DNA_brute(y, n, k, l, N, K, c1, q, len_last, lim, P2, codebook_DNA, d_min, opt = False,
+                         check_parity_mode="protected", c2=1):
+    if check_parity_mode == "unprotected":
+        # P2 must have been computed with extra=c2 (patterns over K+c1+c2 segments)
+        return _GCP_Decode_DNA_unprotected(y, n, k, l, N, K, c1, q, len_last, lim, P2, opt, c2)
+    if c2 != 1:
+        raise ValueError("c2 (number of check parities) other than 1 requires check_parity_mode='unprotected'.")
     # Initializations
     uhat = None
     delta = len(y) - n
@@ -451,13 +458,21 @@ def divide_vector_dna(x, y):
 
 def find_min_levenshtein_row(A, v, d_min):
     """
-    A: iterable of m rows (strings of DNA bases), each row length n_check
-    v: DNA string of length n_check
-    Returns (min_index_1based, min_distance)
+    A: codebook rows, each of length n_check; v: received tail.
+    Returns (index, distance) of the first row within (d_min - 1) // 2 of v (suffix sequence-Levenshtein distance), or
+    else of the first row at minimum distance. Computed for all rows at once
+    (mgcp.utils.tail_decode); same result as scanning the rows in order.
     """
+    if len(v) == 0:
+        return _find_min_levenshtein_row_scan(A, v, d_min)
+    return find_min_distance_row(A, v, d_min, suffix=True)
+
+
+def _find_min_levenshtein_row_scan(A, v, d_min):
+    """Original row-by-row scan (kept for the empty-tail edge case)."""
     min_dist = float('inf')
     min_idx = -1
-    for i, row in enumerate(A):  
+    for i, row in enumerate(A):
         d = sld_suffix_distance(row, v)
         if d < min_dist:
             min_dist = d
@@ -523,3 +538,69 @@ def levenshtein(a, b):
                           prev[j - 1] + cost)    # substitution
         prev, curr = curr, prev
     return prev[n]
+
+# ============================================================
+#   Unprotected check-parity mode (check symbol sent in the stream)
+# ============================================================
+
+def _rs_check_unprotected(Y, erasures, c1, q, l, rsDecoder, rsEncoder):
+    """Errors-and-erasures RS decoding with all c1+c2 parities, accepted only if at most
+    floor((c1 - e)/2) non-erased symbols were corrected (e = number of erasures). The remaining
+    c2 parities are thereby used only for detection, never for correction.
+    Returns (uhat_bits or None, number_of_corrected_symbols or None)."""
+    e = len(erasures)
+    if e > c1:
+        return None, None
+    Y = [0 if value > q - 1 else value for value in Y]
+    try:
+        Uhat = list(rsDecoder.decode(Y, erase_pos=list(erasures) if e else None)[0])
+    except reedsolo.ReedSolomonError:
+        return None, None
+    Xhat = list(rsEncoder.encode(Uhat))
+    erased = set(erasures)
+    mismatches = sum(1 for i in range(len(Y)) if i not in erased and Xhat[i] != Y[i])
+    if mismatches > (c1 - e) // 2:
+        return None, mismatches
+    uhat_blocks = decimal_to_binary_blocks(Uhat, l)
+    return [int(bit) for block in uhat_blocks for bit in block], mismatches
+
+
+def _GCP_Decode_DNA_unprotected(y, n, k, l, N, K, c1, q, len_last, lim, P2, opt=False, c2=1):
+    """GC+ DNA decoder when the c2 check symbols are blocks K+c1 .. K+c1+c2-1 of the stream
+    (no codebook tail)."""
+    rsEncoder = RSCodec((c1 + c2), c_exp=l)
+    rsDecoder = RSCodec((c1 + c2), c_exp=l)
+    delta = len(y) - n
+    num_blocks = K + c1 + c2
+    base = np.ones(num_blocks, dtype=int) * (l // 2)
+    if len_last < l:
+        base[K - 1] = len_last // 2
+
+    # Fast check: no offset, no erasure, radius floor(c1/2)
+    if delta == 0:
+        Y = divide_vector_dna(y, base)
+        uhat, _ = _rs_check_unprotected(Y, [], c1, q, l, rsDecoder, rsEncoder)
+        if uhat is not None:
+            return uhat, None
+
+    # General check over the offset patterns (all K+c1+1 segments; no tail drift, so no z-loop)
+    uhat_best = None
+    if abs(delta) < lim:
+        P = int(np.sign(delta + np.finfo(float).eps)) * P2[abs(delta)]
+        for i in range(len(P)):
+            row = np.asarray(P[i], dtype=int)
+            if row.shape[0] != num_blocks:
+                raise ValueError("Unprotected mode needs patterns over K+c1+c2 segments "
+                                 "(preCompute_Patterns(..., extra=c2)).")
+            lengths = base + row
+            if np.any(lengths < 0):
+                continue
+            Y = divide_vector_dna(y, lengths)
+            erasures = np.nonzero(row)[0].tolist()
+            uhat, mismatches = _rs_check_unprotected(Y, erasures, c1, q, l, rsDecoder, rsEncoder)
+            if uhat is not None:
+                if not opt or mismatches < (c1 - len(erasures)) // 2:
+                    return uhat, None
+                elif uhat_best is None:
+                    uhat_best = uhat
+    return uhat_best, None

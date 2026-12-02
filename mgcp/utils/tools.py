@@ -1,7 +1,7 @@
 import os
 import numpy as np
 import random
-from multiprocessing import cpu_count
+from mgcp.utils.parallel import available_cpu_count
 from numpy.random import default_rng
 from mgcp.utils.DNA_iid_channel import DNA_iid_channel
 from concurrent.futures import ProcessPoolExecutor
@@ -57,7 +57,7 @@ def error_generator(
         coverage (float): Target mean coverage. Total reads = round(coverage * num_strands).
         bias_sigma (float): Lognormal sigma for coverage bias across strands.
         output_path (str): Where to write the simulated noisy reads.
-        n_workers (int): Number of worker processes. Defaults to cpu_count().
+        n_workers (int): Number of worker processes. Defaults to all available CPU cores.
         seed (int, optional): Reproducible coverage, channel, and shuffle seed.
 
     Returns:
@@ -104,7 +104,7 @@ def error_generator(
         if per_strand_reads[i] > 0
     ]
 
-    n_workers = n_workers or cpu_count()
+    n_workers = n_workers or available_cpu_count()
 
     # Chunk strands into n_workers batches so each worker gets a substantial
     # amount of work per submit. One task per strand (the old approach) means

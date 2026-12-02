@@ -1,9 +1,9 @@
 # MGCP — MGC+ coding for DNA and binary channels with insertion, deletion, and substitution (IDS) errors
 
-MGCP is a Python package implementing the Marker Guess & Checl Plus (MGC+) family of encoders and decoders for both binary and DNA sequences. It contains:
+MGCP is a Python package implementing the Marker Guess & Check Plus (MGC+) family of encoders and decoders for both binary and DNA sequences. It contains:
 
-- Encoders/decoders for binary and DNA sequences (`mgcp.binary`, `mgcp.dna`).
-- File-level codec that encodes a binary file into a collection of DNA sequences and decodes it back from noisy DNA reads (`mgcp.dna.codec`).
+- Encoders/decoders for binary and DNA sequences (`mgcp.binary`, `mgcp.dna`), including multi-read decoding of DNA sequences.
+- File-level codec that encodes a binary file into a collection of DNA sequences and decodes it back from noisy DNA reads, one read at a time or from clusters of reads (`mgcp.dna.codec`).
 - Utility modules for simulation, error models, and plotting (`mgcp.utils`).
 - Command-line interface (`mgcp/cli`) that exposes the main workflows.
 - Demos under `demo/` that show end-to-end examples (these require optional external tools).
@@ -41,11 +41,17 @@ cd mgcp
 pip install -e .
 ```
 
-Runtime dependencies are declared in `setup.cfg`: `numpy`, `scipy`, `tqdm`, `typer`, `reedsolo`, `galois`, and `matplotlib`.
+Runtime dependencies are declared in `setup.cfg`: `numpy`, `scipy`, `tqdm`, `typer`, `reedsolo`, `galois`, `numba`, and `matplotlib`.
 
 ### Optional demo/system dependencies
 
-The core library and CLI do not require external bioinformatics tools. The full demo pipeline uses clustering and multiple sequence alignment tools, so install the demo extras when you want to run the end-to-end demo:
+The core library and CLI do not require external bioinformatics tools, with one exception: multi-read decoding in the codec clusters the reads with CD-HIT unless the input is already clustered (see [Multi-read decoding in the codec](#multi-read-decoding-in-the-codec)). In that case the `cd-hit-est` executable must be installed and on `PATH`, for example:
+
+```bash
+conda install -c bioconda cd-hit
+```
+
+The full demo pipeline uses clustering and multiple sequence alignment tools, so install the demo extras when you want to run the end-to-end demo:
 
 ```bash
 pip install -e '.[demo]'
@@ -71,7 +77,7 @@ from mgcp.binary import encode, decode
 codeword, metadata = encode(
     binary_message="0101010011110110",
     l=4,
-    parities_count=4,
+    guess_parities_count=4,
     marker_period=2,
     export_json=True,
     export_path="mgcp_encode_meta.json",
@@ -101,12 +107,14 @@ print(decoded_message)
 
 - `binary_message`: Information bits, provided either as a binary string such as `"0101"` or as a list of `0` and `1` values such as `[0, 1, 0, 1]`. Its length must be divisible by `l`.
 - `l`: Symbol length (block size) in bits. It must not exceed `8`.
-- `parities_count`: Number of guess parities added by the MGC+ encoder. Each parity adds `l` redundant bits.
+- `guess_parities_count`: Number of guess parities added by the MGC+ encoder. Each parity adds `l` redundant bits. (`parities_count` is still accepted as a deprecated alias.)
 - `marker_period`: Marker mode. Use `0` for no marker, `1` for period-1 markers, and `2` for period-2 markers.
+- `check_parity_mode`: (Optional; Default: `"unprotected"`) `"unprotected"`: the check parities are sent as ordinary final blocks. `"protected"`: the check parity is sent as a check-parity codebook word appended at the end. Stored in the metadata and used by the decoder.
+- `check_parities_count`: (Optional; Default: `1`) Number of check parities. Values other than `1` are only allowed in `"unprotected"` mode, where each extra check parity adds one more `l`-bit block. Check blocks are marked like the other blocks, except that no marker follows the final block. It is stored in the metadata and used automatically by the decoder.
 - `export_json`: (Optional; Default: `False`) When `True`, writes metadata to a local JSON file for later decoding.
 - `export_path`: (Optional; Default: `mgcp_encode_meta.json` in the current directory) Path for the exported metadata JSON file.
 
-For `marker_period=2`, the number of data blocks plus `parities_count` must be even.
+For `marker_period=2`, the number of data blocks plus `guess_parities_count` must be even. The number of data blocks plus guess and check parities must not exceed `2^l - 1` (the Reed-Solomon code length over GF(2^l)).
 
 #### Decoding parameters
 
@@ -115,6 +123,8 @@ For `marker_period=2`, the number of data blocks plus `parities_count` must be e
 - `meta_path`: (Optional) Path for metadata JSON. Used when `metadata` is not passed.
 - `Pd`, `Pi`, `Ps`: (Optional) Channel deletion, insertion, and substitution probabilities. Provide all three together, or leave all unset.
 - `return_diagnostics`: (Optional; Default: `False`) When `True`, returns decoding diagnostics.
+- `decoding_depths`: (Optional; Default: `[1, 1, 0, 0, 0]`; marker period 0 only) Search depths of the decoder. Entry `d` is the number of extra insertion/deletion pairs tried when the sequence is `d` bits longer or shorter than expected. Larger length differences than the list length are not searched. Larger depths can correct more errors, but decoding is slower and wrong decodings are more likely. CLI: `--decoding-depths 1,1,0,0,0`.
+- `soft_fallback`: (Optional; Default: `True`; marker periods 1 and 2 with `l=7` or `l=8` only) If the hard decoder fails, a soft decoder (BCJR + Chase) is used as a fallback. CLI: `--no-soft-fallback`.
 
 When `Pd`, `Pi`, and `Ps` are not passed to the decoder, it estimates them from the `corrupted_sequence` if markers are included.
 
@@ -128,7 +138,7 @@ from mgcp.dna import encode, decode
 codeword, metadata = encode(
     binary_message="0101010011110110",
     l=4,
-    parities_count=4,
+    guess_parities_count=4,
     marker_period=0,
     export_json=True,
     export_path="mgcp_encode_meta.json",
@@ -136,14 +146,14 @@ codeword, metadata = encode(
 print(codeword)
     
 corrupted_sequence = list(codeword)
-# Substitute the 1st base (counting from 0) from T to A
-corrupted_sequence[1] = "A"
+# Substitute the 1st base from T to A
+corrupted_sequence[0] = "A"
 # Substitute the 16th base from C to T
-corrupted_sequence[16] = "T"
-# Delete the 9th and 10th bases
+corrupted_sequence[15] = "T"
+# Delete the 10th and 11th bases
 del corrupted_sequence[9:11]
 # Insert G at the 3rd position
-corrupted_sequence.insert(3, "G")
+corrupted_sequence.insert(2, "G")
 corrupted_sequence = "".join(corrupted_sequence)
 print(corrupted_sequence)
 
@@ -163,22 +173,74 @@ print(decoded_message)
 
 - `binary_message`: Information bits, provided either as a binary string such as `"0101"` or as a list of `0` and `1` values such as `[0, 1, 0, 1]`. Its length must be divisible by `l`.
 - `l`: Symbol length (block size) in bits. It must not exceed `8`.
-- `parities_count`: Number of guess parities added by the MGC+ encoder. Each parity adds `l` redundant bits.
+- `guess_parities_count`: Number of guess parities added by the MGC+ encoder. Each parity adds `l` redundant bits. (`parities_count` is still accepted as a deprecated alias.)
 - `marker_period`: Marker mode. Use `0` for no marker, `1` for period-1 markers, and `2` for period-2 markers.
+- `check_parity_mode`: (Optional; Default: `"unprotected"`) `"unprotected"`: the check parities are sent as ordinary final blocks. `"protected"`: the check parity is sent as a check-parity codebook word appended at the end. Stored in the metadata and used by the decoder.
+- `check_parities_count`: (Optional; Default: `1`) Number of check parities. Values other than `1` are only allowed in `"unprotected"` mode, where each extra check parity adds one more `l`-bit block. Check blocks are marked like the other blocks, except that no marker follows the final block. It is stored in the metadata and used automatically by the decoder.
 - `export_json`: (Optional; Default: `False`) When `True`, writes metadata to a local JSON file for later decoding.
 - `export_path`: (Optional; Default: `mgcp_encode_meta.json` in the current directory) Path for the exported metadata JSON file.
 
-For `marker_period=2`, the number of data blocks plus `parities_count` must be even.
+For `marker_period=2`, the number of data blocks plus `guess_parities_count` must be even. The number of data blocks plus guess and check parities must not exceed `2^l - 1` (the Reed-Solomon code length over GF(2^l)).
 
 #### Decoding parameters
 
-- `corrupted_sequence`: Corrupted (noisy) DNA sequence over `A`, `T`, `C`, and `G`.
+- `corrupted_sequence`: Corrupted (noisy) DNA sequence over `A`, `T`, `C`, and `G`. In `"multi-read"` mode, a list of reads of the same sequence.
 - `metadata`: Metadata returned by `encode(...)`.
 - `meta_path`: (Optional) Path of metadata JSON. Used when `metadata` is not passed.
-- `Pd`, `Pi`, `Ps`: (Optional) Channel deletion, insertion, and substitution probabilities. Provide all three together, or leave all unset.
+- `Pd`, `Pi`, `Ps`: (Optional in `"single-read"` mode, required in `"multi-read"` mode) Channel deletion, insertion, and substitution probabilities. Provide all three together, or leave all unset.
 - `return_diagnostics`: (Optional; Default: `False`) When `True`, returns decoding diagnostics.
+- `decoding_mode`: (Optional; Default: `"single-read"`) `"single-read"` decodes one read; `"multi-read"` decodes several reads of the same sequence jointly (see below).
+- `multi_read_processes`: (Optional; Default: `1`; `"multi-read"` mode only) Number of worker processes used within the multi-read decoding of the sequence: the BCJR pass of each read and the block maximum-likelihood step of each group of blocks run in parallel. The result is the same for any value. Setting it in `"single-read"` mode has no effect and gives a warning.
+- `decoding_depths`: (Optional; Default: `[1, 1, 0, 0, 0]`; marker period 0 only) Search depths of the decoder. Entry `d` is the number of extra insertion/deletion pairs tried when the sequence is `d` bases longer or shorter than expected. Larger length differences than the list length are not searched. Larger depths can correct more errors, but decoding is slower and wrong decodings are more likely. CLI: `--decoding-depths 1,1,0,0,0`.
+- `soft_fallback`: (Optional; Default: `True`; marker periods 1 and 2 with `l=8` only) If the hard decoder fails, a soft decoder (BCJR + Chase) is used as a fallback. CLI: `--no-soft-fallback`.
 
 When `Pd`, `Pi`, and `Ps` are not passed to the decoder, it estimates them from the `corrupted_sequence` if markers are included.
+
+#### Multi-read decoding
+
+When several noisy reads of the same DNA sequence are available, `decoding_mode="multi-read"` decodes them jointly instead of one at a time. The decoder combines soft information from all reads (a BCJR pass over the marker trellis of each read, block-wise maximum-likelihood symbol probabilities, and Chase decoding of the Reed-Solomon code), so it can recover sequences that no single read decodes on its own.
+
+```python
+from mgcp.dna import encode, decode
+
+codeword, metadata = encode(
+    binary_message="01010100111101100011101001011100",
+    l=8,
+    guess_parities_count=4,
+    marker_period=2,
+    export_json=True,
+    export_path="mgcp_encode_meta.json",
+)
+
+def substitute(seq, i, base):
+    return seq[:i] + base + seq[i + 1:]
+
+# Three noisy reads of the same codeword
+read_1 = substitute(codeword, 5, "A")               # substitute the 6th base (G -> A)
+read_1 = read_1[:20] + read_1[21:]                  # delete the 21st base
+read_2 = substitute(codeword, 29, "A")              # substitute the 30th base (C -> A)
+read_2 = read_2[:12] + "T" + read_2[12:]            # insert T at the 13th position
+read_3 = substitute(codeword, 8, "T")               # substitute the 9th base (A -> T)
+read_3 = read_3[:33] + read_3[34:]                  # delete the 34th base
+
+decoded_message = decode(
+    [read_1, read_2, read_3],
+    metadata=metadata,
+    Pd=0.03,
+    Pi=0.003,
+    Ps=0.03,
+    decoding_mode="multi-read",
+)
+print(decoded_message)
+```
+
+Multi-read decoding requirements and behavior:
+
+- Supported for `marker_period=1` and `marker_period=2` with `l=8`, in both check-parity modes (protected and unprotected) and for any `check_parities_count`.
+- `Pd`, `Pi`, and `Ps` must be provided.
+- A single read is decoded with the single-read decoder (using the given `Pd`, `Pi`, and `Ps`), with the soft fallback if it fails (unless `soft_fallback=False`).
+- At most 50 reads are used: when more are given, 50 of them are selected at random (with a fixed seed, so decoding is reproducible).
+- With `multi_read_processes > 1`, the worker processes are started on the first call and reused by later calls in the same Python session (the pool is rebuilt if the number changes and closed when Python exits). Parallel decoding mostly pays off with many reads (roughly a dozen or more).
 
 ### 2.3 `mgcp.codec`
 
@@ -195,7 +257,7 @@ def main():
     encode(
         file_name="data.bin",
         max_length=120,
-        inner_redundancy=4,
+        inner_guess_parities=4,
         outer_rate=0.9,
         input_path="./",
         useMarker=False,
@@ -220,14 +282,16 @@ if __name__ == "__main__":
 
 - `file_name`: Input file name, for example `data.bin`.
 - `max_length`: Target maximum DNA sequence length. The encoder chooses the largest possible encoded sequence length below the specified maximum.
-- `inner_redundancy`: Number of guess parities used by the inner DNA-MGC+ code. Set `0` to exclude inner redundancy.
+- `inner_guess_parities`: Number of guess parities used by the inner DNA-MGC+ code. Set `0` to exclude the inner code. (`inner_redundancy` is still accepted as a deprecated alias.)
 - `outer_rate`: Outer code rate in `(0, 1)`. For example, `0.9` means about 90% information sequences and 10% redundant sequences.
 - `input_path`: (Optional; Default: current directory) Folder path containing the input file.
 - `useMarker`: (Optional; Default: `True`) Use period-2 marker-based inner encoding when `True`; use no-marker encoding when `False`.
+- `check_parity_mode`: (Optional; Default: `"protected"`) `"protected"`: the check parity is sent as a check-parity codebook word appended at the end of each sequence. `"unprotected"`: the check parities are sent as ordinary blocks. Stored in `encoding_params.json` and used by the decoder.
+- `inner_check_parities`: (Optional; Default: `1`) Number of check parities of the inner code. Values other than `1` require `check_parity_mode="unprotected"` and `inner_guess_parities > 0`. Stored in `encoding_params.json` and used automatically by the decoder.
 - `filtered`: (Optional; Default: `False`) When `True`, each encoded packet contains the full `2^16 = 65536` candidate sequences, and the output reports how many sequences to retain to attain the specified `outer_rate`. The sequences to be retained should be selected manually by the user based on the desired content-specific constraints. The implementation does not support automatic filtering based on predefined constraints.
 - `seed`: (Optional; Default: `123456`) Seed value to randomize the order of sequence and packet IDs.
 - `max_seqs_per_packet`: (Optional; Default: `4096`) Optional upper bound on the number of encoded sequences per packet. Default: `4096`.
-- `processes`: (Optional; Default: all detected CPU cores) Worker count for parallelized packet encoding.
+- `processes`: (Optional; Default: all available CPU cores) Worker count for parallelized packet encoding.
 
 Encoding writes:
 
@@ -236,12 +300,52 @@ Encoding writes:
 
 #### Decoding parameters
 
-- `file_name`: Text file containing DNA reads or consensus sequences, usually `encoded_file.txt` or `reads.txt`.
+- `file_name`: Text file containing DNA reads or consensus sequences, usually `encoded_file.txt` or `reads.txt`. In `"multi-read"` mode it can also contain reads already grouped into clusters (see below).
 - `input_path`: (Optional; Default: current directory) folder path containing `file_name`.
-- `processes`: (Optional; Default: all detected CPU cores) Worker count for parallelized inner and outer decoding.
+- `processes`: (Optional; Default: all available CPU cores) Total number of worker processes for decoding: inner decoding (in parallel across reads, or across clusters in `"multi-read"` mode), outer decoding and, in `"multi-read"` mode, CD-HIT clustering. In `"multi-read"` mode, `processes // multi_read_processes` clusters are decoded at the same time.
 - `return_details`: (Optional; Default: `False`) When `True`, returns decoding diagnostics.
+- `decoding_mode`: (Optional; Default: `"single-read"`) `"single-read"` decodes every line of the input independently; `"multi-read"` decodes clusters of reads of the same sequence jointly (see below).
+- `Pd`, `Pi`, `Ps`: (Optional in `"single-read"` mode, required in `"multi-read"` mode) Channel deletion, insertion, and substitution probabilities, passed to the inner decoder. Provide all three together, or leave all unset (the inner decoder then estimates them from each read).
+- `multi_read_processes`: (Optional; Default: `1`; `"multi-read"` mode only) Number of worker processes used within the decoding of one cluster (see `multi_read_processes` in [Multi-read decoding](#multi-read-decoding)). Unlike `processes`, which is the total budget, this is the number of processes per cluster: for example, `processes=16` and `multi_read_processes=8` decode 2 clusters at a time with 8 processes each, and the defaults (`multi_read_processes=1`) decode `processes` clusters at a time with one process each. Setting it in `"single-read"` mode has no effect and gives a warning.
+- `decoding_depths`: (Optional; Default: `[1, 1, 0, 0, 0]`; files encoded with `useMarker=False` and an inner code only) Search depths of the inner decoder; see `decoding_depths` in [mgcp.dna](#22-mgcpdna). CLI: `--decoding-depths 1,1,0,0,0`.
+- `soft_fallback`: (Optional; Default: `True`; files encoded with `useMarker=True`) Soft fallback of the inner decoder; see `soft_fallback` in [mgcp.dna](#22-mgcpdna). CLI: `--no-soft-fallback`.
 
 Decoder reads `encoding_params.json` from the current working directory and writes `decoded_output<original_extension>`.
+
+#### Multi-read decoding in the codec
+
+With `decoding_mode="multi-read"`, the decoder groups the reads into clusters (one cluster per encoded sequence, ideally) and decodes each cluster jointly with the DNA multi-read decoder (see [Multi-read decoding](#multi-read-decoding)). It requires a file encoded with `useMarker=True` and `inner_guess_parities > 0`, and `Pd`, `Pi`, and `Ps` must be provided. It works with any `check_parity_mode` and `inner_check_parities`, which are read from `encoding_params.json`.
+
+```python
+from mgcp.dna.codec import decode
+
+details = decode(
+    file_name="reads.txt",
+    input_path="./",
+    processes=4,
+    decoding_mode="multi-read",
+    Pd=0.0447,
+    Pi=0.0026,
+    Ps=0.0527,
+    return_details=True,
+)
+```
+
+The input file can be given in one of two forms:
+
+- **Already clustered:** a text file in which each cluster starts with a header line beginning with `>cluster_`, followed by the reads of that cluster, one per line. Lines of the form `read_id<TAB>sequence` (as written by the demo's clustering step) are also accepted. CD-HIT is not needed in this case.
+
+  ```
+  >cluster_1
+  TTTAGATCACAGCCTTGAACTTACTAAACATCACAAGACATCG
+  TTTAGGTCACAGTCCTTGAACGTTACTAAAAATCACAAGACATCG
+  >cluster_2
+  ...
+  ```
+
+- **Unclustered reads**, one per line: the reads are clustered with CD-HIT (`cd-hit-est -c 0.80 -n 5 -d 0 -r 0`), which must then be installed and on `PATH`. The clusters are saved in the clustered format above to `clusters_cdhit.txt`, so the same reads can be decoded again without re-clustering.
+
+Each cluster with a single read is decoded with the single-read decoder; larger clusters are decoded jointly (at most 50 reads per cluster, selected at random with a fixed seed when there are more). The decoded sequences are then grouped by sequence ID and outer-decoded as in single-read mode. In `"single-read"` mode, `>cluster_` header lines are ignored and every read is decoded independently.
 
 #### Hard-coded MGC+ code parameters
 
@@ -281,7 +385,7 @@ mgcp binary encode "0101010011110110" 4 4 2
 Decode the binary message from a corrupted sequence (the 5th and 6th bits of the codeword are deleted and the 19th is substituted):
 
 ```bash
-mgcp binary decode "0101000011111011010111110111001010101100010010100101101100100011"
+mgcp binary decode "0101000011111011100111110111001010101100010011"
 ```
 
 Generate a frame error rate vs. code rate (FER-vs-coderate) plot for the binary case:
@@ -303,10 +407,17 @@ Encode a single binary message into a single DNA sequence, with the symbol lengt
 mgcp dna encode "0101010011110110" 4 4 0
 ```
 
-Decode the binary message from a corrupted DNA sequence (substitutions: 1st (T->A) and 16th (C->T) bases, deletions: 9th and 10th bases, insertion: 'G' is inserted at the 3rd position):
+Decode the binary message from a corrupted DNA sequence (substitutions: 1st (T->A) and 16th (C->T) bases, deletions: 10th and 11th bases, insertion: 'G' is inserted at the 3rd position):
 
 ```bash
-mgcp dna decode "TATGAGGTCGGTTTCTCTGATTGTGTT"
+mgcp dna decode "ATGTAGGTCGGTTTTAG"
+```
+
+Decode several noisy reads of the same DNA sequence jointly with the multi-read decoder (the three reads of the Python [multi-read example](#multi-read-decoding), separated by spaces; `Pd`, `Pi`, and `Ps` are required; add `--multi-read-processes N` to decode with `N` worker processes):
+
+```bash
+mgcp dna encode "01010100111101100011101001011100" 8 4 2
+mgcp dna decode TTTAGATCACAGCCTTGAACTTACTAAACATCACAAGACATCG TTTAGGTCACAGTCCTTGAACGTTACTAAAAATCACAAGACATCG TTTAGGTCTCAGCCTTGAACGTTACTAAACATCCAAGACATCG --decoding-mode multi-read --pd 0.03 --pi 0.003 --ps 0.03
 ```
 
 Generate a DNA frame error rate vs. code rate (FER-vs-coderate) plot:
@@ -319,6 +430,12 @@ Generate a DNA frame error rate vs. channel error rate (FER-vs-Pe) plot:
 
 ```bash
 mgcp dna plot fer-vs-pe 256 8 8 2 --pe-min 0.001 --pe-max 0.011 --pe-step 0.001 --num-iterations 1000
+```
+
+Both DNA plots accept `--number-of-reads` (Default: `1`). With more than one read, each simulated frame is sent through the channel that many times and decoded with the multi-read decoder (marker period `1` or `2` and `l = 8` only). In all plots the decoder is given the channel's true `Pd`, `Pi`, and `Ps` at each `Pe`. As in the codec, `--processes` is the total number of worker processes and `--multi-read-processes` (Default: `1`; only with more than one read) the number used within the decoding of one frame, so `processes // multi-read-processes` frames are simulated at the same time. For example, FER vs. `Pe` with 3 reads per frame:
+
+```bash
+mgcp dna plot fer-vs-pe 256 8 8 2 --pe-min 0.05 --pe-max 0.11 --pe-step 0.01 --num-iterations 1000 --number-of-reads 3
 ```
 
 ### 3.3 `mgcp codec`
@@ -345,6 +462,19 @@ mgcp codec decode "encoded_file.txt" --input-path ./ --processes 4
 mgcp codec decode "reads.txt" --input-path ./ --processes 4
 ```
 
+Retrieve the file from noisy reads with the multi-read decoder (reads clustered with CD-HIT, or an already clustered input file; `--pd`, `--pi`, and `--ps` are required; the file must have been encoded with markers, i.e. without `--no-marker`):
+
+```bash
+mgcp codec decode "reads.txt" --input-path ./ --processes 4 --decoding-mode multi-read --pd 0.0447 --pi 0.0026 --ps 0.0527
+mgcp codec decode "clusters.txt" --input-path ./ --processes 4 --decoding-mode multi-read --pd 0.0447 --pi 0.0026 --ps 0.0527
+```
+
+`--processes` is the total number of worker processes and `--multi-read-processes` (Default: `1`) the number used within the decoding of one cluster. For example, with large clusters, decode 2 clusters at a time with 2 processes each:
+
+```bash
+mgcp codec decode "reads.txt" --input-path ./ --processes 4 --multi-read-processes 2 --decoding-mode multi-read --pd 0.0447 --pi 0.0026 --ps 0.0527
+```
+
 The original file extension is restored automatically from `encoding_params.json`.
 
 ## 4. Multi-packet support
@@ -367,7 +497,7 @@ Large files are automatically split into independent packets during codec encodi
 #### Decoding
 
 - DNA sequences are read from the input text file. Empty lines and lines beginning with `#` are ignored.
-- Inner decoding recovers packet IDs and sequence IDs.
+- Inner decoding (of each read, or of each cluster in multi-read mode) recovers packet IDs and sequence IDs.
 - DNA sequences are grouped by packet ID.
 - Each packet is outer-decoded independently, using parallel workers when available.
 - Decoded packet payloads are concatenated in packet order.

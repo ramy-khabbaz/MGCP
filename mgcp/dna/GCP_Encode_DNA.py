@@ -23,10 +23,22 @@ def decimal_to_binary_blocks(decimal_list, block_length):
     # Convert each decimal number to binary with fixed block length
     return [f"{x:0{block_length}b}" for x in decimal_list]
 
-def GCP_Encode_DNA_brute(u, l, c1, codebook_DNA):
+def GCP_Encode_DNA_brute(u, l, c1, codebook_DNA, check_parity_mode="protected", c2=1):
+    """GC+ DNA encoder (no markers).
+    check_parity_mode:
+      "protected"   (default here) - the c2 check-parity symbol is removed from the stream and sent
+                    as a codeword of the check-parity codebook appended at the end;
+      "unprotected" - the check-parity symbol stays in the stream as an ordinary block (after the
+                    last marker, without a marker of its own) and is protected by the RS code only.
+    c2: number of check-parity symbols (default 1). Values other than 1 are only allowed in
+        "unprotected" mode, where the c2 check blocks end the stream (no markers in this mode).
+    """
     # Original calculations for block sizes and Reed-Solomon encoding
     k = len(u)
-    c2 = 1
+    if c2 < 1:
+        raise ValueError(f"c2 (number of check parities) must be at least 1, got {c2}.")
+    if c2 != 1 and check_parity_mode != "unprotected":
+        raise ValueError("c2 (number of check parities) other than 1 requires check_parity_mode='unprotected'.")
     K = int(np.ceil(k / l))
     N = K + c1 + c2
     q = 2**l
@@ -43,6 +55,12 @@ def GCP_Encode_DNA_brute(u, l, c1, codebook_DNA):
 
     if k % l != 0:
         x[(K-1)*l : K*l - (k % l)] = []
+
+    if check_parity_mode == "unprotected":
+        # Check parity stays in the stream as the last block; no codebook tail.
+        x = binary_to_dna(x)
+        n = len(x)
+        return x, n, N, K, q, U, X
 
     # Extract the last l bits as check parity (drives the codebook index)
     check_par = x[-l*c2:]

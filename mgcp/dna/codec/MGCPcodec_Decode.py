@@ -6,15 +6,23 @@ from tqdm import tqdm
 import os
 import math
 from pathlib import Path
-from reedsolo import RSCodec
+from reedsolo import RSCodec, find_prime_polys
 import galois
 import json
 import pickle
 import hashlib
+import functools
 from mgcp.utils.loader import load_codebook_dna
 from mgcp.dna.preCompute_Patterns import preCompute_Patterns
 from mgcp.dna.GCP_Decode_DNA import GCP_Decode_DNA_brute
-from mgcp.dna.decode import decode as decode_dna
+import warnings
+from mgcp.dna.decode import (decode as decode_dna, decode_multi_read, _resolve_explicit_decoder_error_rates,
+                             _check_multi_read_processes)
+from mgcp.utils import clustering
+from mgcp.utils.parallel import available_cpu_count
+from mgcp.utils.compat import metadata_value
+from mgcp.utils.decoding_depths import DEFAULT_DECODING_DEPTHS, check_decoding_depths
+from mgcp.dna.codec.grs_decoder import BatchGRSDecoder, GRSDecodingError, grs_decode_subset
 from mgcp.dna.codec.multipacket_utils import (
     FILTERED_CANDIDATE_POOL_SIZE,
     MAX_SEQS_PER_PACKET,
@@ -38,18 +46,24 @@ def decode_task_GCP(args):
     p = _global_params
     uhat, _ = GCP_Decode_DNA_brute(
         consensus_seq, p["n"], p["k"], p["l_in"], p["N"], p["K"],
-        p["c1"], p["q"], p["len_last"], p["lim"], p["P2"], p["codebook"], p["dmin"], p["opt"]
+        p["c1"], p["q"], p["len_last"], p["lim"], p["P2"], p["codebook"], p["dmin"], p["opt"],
+        check_parity_mode=p.get("check_parity_mode", "protected"), c2=p.get("c2", 1),
     )
     return idx, "OK", uhat
 
 
 def _decode_realtime_task(args):
-    idx, consensus_seq, metadata = args
+    idx, consensus_seq, metadata, rates, soft_fallback = args
     try:
+        Pd, Pi, Ps = rates if rates is not None else (None, None, None)
         uhat, diagnostics = decode_dna(
             consensus_seq,
             metadata=metadata,
+            Pd=Pd,
+            Pi=Pi,
+            Ps=Ps,
             return_diagnostics=True,
+            soft_fallback=soft_fallback,
         )
     except Exception as exc:
         return idx, None, {
@@ -101,14 +115,14 @@ def _summarize_realtime_diagnostics(diagnostics):
 
 
 def _normalize_worker_count(requested=None):
-    """Return a portable, positive worker count capped by available CPUs."""
-    available = os.cpu_count() or 1
+    """Return a positive worker count capped by the available CPUs (default: all available CPU cores)."""
+    available = available_cpu_count()
     if requested is None:
-        requested = max(1, available // 2)
+        requested = available
     try:
         requested = int(requested)
     except (TypeError, ValueError):
-        requested = max(1, available // 2)
+        requested = available
     return max(1, min(requested, available))
 
 
@@ -131,11 +145,13 @@ def _plan_multipacket_workers(total_workers, num_packets):
 
 
 def parallel_decode_GCP(consensuses, n, k, l_in, N, K, c1, q, len_last, lim,
-                        Patterns, codebook, dmin, opt, n_workers=None, show_progress=True):
+                        Patterns, codebook, dmin, opt, n_workers=None, show_progress=True,
+                        check_parity_mode="protected", c2=1):
     params = {
         "n": n, "k": k, "l_in": l_in, "N": N, "K": K,
         "c1": c1, "q": q, "len_last": len_last, "lim": lim,
-        "P2": Patterns, "codebook": codebook, "dmin": dmin, "opt": opt
+        "P2": Patterns, "codebook": codebook, "dmin": dmin, "opt": opt,
+        "check_parity_mode": check_parity_mode, "c2": c2,
     }
     tasks = [(idx, seq) for idx, seq in enumerate(consensuses)]
     uhats = [None] * len(tasks)
@@ -146,7 +162,8 @@ def parallel_decode_GCP(consensuses, n, k, l_in, N, K, c1, q, len_last, lim,
         for idx, consensus_seq in tqdm(tasks, total=len(tasks), desc="Decoding", disable=not show_progress):
             uhat, _ = GCP_Decode_DNA_brute(
                 consensus_seq, n, k, l_in, N, K,
-                c1, q, len_last, lim, Patterns, codebook, dmin, opt
+                c1, q, len_last, lim, Patterns, codebook, dmin, opt,
+                check_parity_mode=check_parity_mode, c2=c2,
             )
             uhats[idx] = uhat
     else:
@@ -160,21 +177,123 @@ def parallel_decode_GCP(consensuses, n, k, l_in, N, K, c1, q, len_last, lim,
     decoding_time = time.perf_counter() - start_time
     return decoding_time, uhats
 
-def parallel_decode_realtime(consensuses,
-                             n, l_in, N, K, c1, marker_period, q,
-                             n_workers=None, show_progress=True):
-    metadata = {
+def _realtime_metadata(n, l_in, N, K, c1, marker_period, q, check_parity_mode, c2):
+    return {
         "l": l_in,
-        "parities_count": c1,
+        "guess_parities_count": c1,
         "marker_period": marker_period,
         "k": K * l_in,
         "K": K,
         "n": n,
         "N": N,
         "q": q,
+        "check_parity_mode": check_parity_mode,
+        "check_parities_count": c2,
+    }
+
+
+def _decode_cluster_task(args):
+    idx, reads, metadata, rates, seed, multi_read_processes, soft_fallback = args
+    try:
+        uhat, diagnostics = decode_multi_read(reads, metadata, *rates, return_diagnostics=True, seed=seed,
+                                              multi_read_processes=multi_read_processes,
+                                              soft_fallback=soft_fallback)
+    except Exception as exc:
+        return idx, None, {
+            "error": f"{type(exc).__name__}: {exc}",
+            "selected_profile": None,
+            "estimated_Pe": None,
+            "decoder": None,
+        }
+    return idx, uhat, diagnostics
+
+
+def _cluster_workers(processes, multi_read_processes):
+    """Clusters decoded at the same time: the total budget `processes` divided by the processes used within
+    each cluster's decoding (at least 1)."""
+    processes = _normalize_worker_count(processes)
+    if multi_read_processes > processes:
+        warnings.warn(
+            f"multi_read_processes={multi_read_processes} exceeds the total process budget ({processes}); "
+            f"decoding one cluster at a time with {multi_read_processes} processes.", UserWarning, stacklevel=3)
+    return max(1, processes // multi_read_processes)
+
+
+def parallel_decode_multiread(clusters,
+                              n, l_in, N, K, c1, marker_period, q, rates, seed,
+                              n_workers=None, show_progress=True,
+                              check_parity_mode="protected", c2=1, multi_read_processes=1, soft_fallback=True):
+    """Decode each cluster of reads: one read with the single-read decoder, several jointly with the
+    multi-read decoder (at most multiread.MAX_READS reads, chosen at random with seed + cluster index).
+
+    n_workers is the total process budget: n_workers // multi_read_processes clusters are decoded at the same
+    time, each with multi_read_processes processes."""
+    from mgcp.dna import multiread   # loaded only when multi-read decoding is used
+    metadata = _realtime_metadata(n, l_in, N, K, c1, marker_period, q, check_parity_mode, c2)
+    tasks = [(idx, reads, metadata, rates, seed + idx, multi_read_processes, soft_fallback)
+             for idx, reads in enumerate(clusters)]
+    uhats = [None] * len(tasks)
+    diagnostics = [None] * len(tasks)
+    parallel_clusters = _cluster_workers(n_workers, multi_read_processes)
+    n_workers = _cap_workers_for_tasks(parallel_clusters, len(tasks))
+    if any(len(reads) > 1 for reads in clusters):
+        multiread.warm_up()          # compile once here, so forked workers do not each compile
+    if n_workers != 1:
+        multiread.shutdown_pool()    # no live pool (and its threads) in this process when the workers fork
+
+    start_time = time.perf_counter()
+    if n_workers == 1:
+        results = map(_decode_cluster_task, tasks)
+    else:
+        executor = ProcessPoolExecutor(max_workers=n_workers)
+        chunksize = max(1, len(tasks) // (n_workers * 8))
+        results = executor.map(_decode_cluster_task, tasks, chunksize=chunksize)
+
+    try:
+        for idx, uhat, item_diagnostics in tqdm(results, total=len(tasks), desc="Decoding clusters",
+                                                disable=not show_progress):
+            uhats[idx] = uhat
+            diagnostics[idx] = item_diagnostics
+    finally:
+        if n_workers != 1:
+            executor.shutdown()
+
+    decoding_time = time.perf_counter() - start_time
+    sizes = [len(reads) for reads in clusters]
+    cluster_summary = {
+        "clusters": len(clusters),
+        "single_read_clusters": sum(1 for size in sizes if size == 1),
+        "multi_read_clusters": sum(1 for size in sizes if size > 1),
+        "min_cluster_size": min(sizes) if sizes else 0,
+        "max_cluster_size": max(sizes) if sizes else 0,
+        "mean_cluster_size": (sum(sizes) / len(sizes)) if sizes else 0.0,
+        "clusters_subsampled": sum(1 for size in sizes if size > multiread.MAX_READS),
+        "decoded_clusters": sum(1 for uhat in uhats if uhat is not None),
+        "failed_clusters": sum(1 for uhat in uhats if uhat is None),
+        "parallel_clusters": n_workers,
+        "multi_read_processes": multi_read_processes,
+    }
+    return decoding_time, uhats, _summarize_realtime_diagnostics(diagnostics), cluster_summary
+
+
+def parallel_decode_realtime(consensuses,
+                             n, l_in, N, K, c1, marker_period, q,
+                             n_workers=None, show_progress=True,
+                             check_parity_mode="protected", c2=1, rates=None, soft_fallback=True):
+    metadata = {
+        "l": l_in,
+        "guess_parities_count": c1,
+        "marker_period": marker_period,
+        "k": K * l_in,
+        "K": K,
+        "n": n,
+        "N": N,
+        "q": q,
+        "check_parity_mode": check_parity_mode,
+        "check_parities_count": c2,
     }
     tasks = [
-        (idx, seq, metadata)
+        (idx, seq, metadata, rates, soft_fallback)
         for idx, seq in enumerate(consensuses)
     ]
     uhats = [None] * len(tasks)
@@ -312,9 +431,27 @@ def consensus_by_strand_id_grs(
     out.sort(key=lambda x: first_seen[x[0]])
     return out, strand_to_positions
 
+@functools.lru_cache(maxsize=None)
+def _rs_prim(c_exp):
+    """Primitive polynomial that RSCodec(nsym, c_exp=c_exp) chooses for c_exp != 8.
+    Finding it is the slow part of constructing an RSCodec over GF(2^16) (~0.15 s), so it is
+    done once per process."""
+    return find_prime_polys(generator=2, c_exp=c_exp, fast_primes=True, single=True)
+
+def _rs_codec(nsym, c_exp):
+    """Same codec as RSCodec(nsym, c_exp=c_exp), without repeating the primitive-polynomial search.
+
+    Built fresh on every call on purpose: constructing an RSCodec also resets reedsolo's
+    module-level state (e.g. its internal buffer type), which RSCodec.decode() does not
+    restore. A cached GF(2^16) codec fails after any GF(2^8) codec (such as the inner
+    decoder's) has been constructed in the same process."""
+    if c_exp == 8:
+        return RSCodec(nsym, c_exp=8)
+    return RSCodec(nsym, nsize=2 ** c_exp - 1, prim=_rs_prim(c_exp), c_exp=c_exp)
+
 def _decode_row(args):
     row_idx, row, C, l = args
-    rsDecoder = RSCodec(C, c_exp=l)
+    rsDecoder = _rs_codec(C, l)
     symbols, erasures = [], []
     for idx, symbol in enumerate(row):
         if symbol == -1:
@@ -324,14 +461,6 @@ def _decode_row(args):
             symbols.append(symbol)
     try:
         message = rsDecoder.decode(symbols, erase_pos=erasures)[0]
-    except Exception as e:
-        raise RuntimeError(f"row {row_idx}: {e}")
-    return row_idx, message
-
-def _decode_row_grs(args):
-    row_idx, row, k, subset_idx, l = args
-    try:
-        message, _, _ = welch_decode_subset(row, k, l, subset_idx)
     except Exception as e:
         raise RuntimeError(f"row {row_idx}: {e}")
     return row_idx, message
@@ -432,247 +561,46 @@ def gf_ones(GF, n):
 
 def welch_decode_subset(y, k, c_exp, subset_idx=None, fcr=0, v=None, prim=None,
                         erasures_idx=None, t_hint=None):
-    if prim is None:
-        GF = galois.GF(2**c_exp)
-    else:
-        GF = galois.GF(2**c_exp, irreducible_poly=prim)
-
-    y = GF(y)
-    m = y.size
-    n_parent = 2**c_exp
-
-    if subset_idx is None:
-        subset_idx = np.arange(m, dtype=int)
-    else:
-        subset_idx = np.asarray(subset_idx, dtype=int)
-        if np.any((subset_idx < 0) | (subset_idx >= n_parent)):
-            raise ValueError("subset_idx out of range")
-        if subset_idx.size != m:
-            raise ValueError("len(subset_idx) must equal len(y)")
-
-    alpha = GF.primitive_element
-    locators_all = np.concatenate([
-        alpha ** (fcr + np.arange(n_parent - 1, dtype=np.int64)),
-        gf_zeros(GF, 1),
-    ])
-    A = locators_all[subset_idx]
-
-    if v is None:
-        v = gf_ones(GF, m)
-    else:
-        v = GF(v)
-        if v.size != m:
-            raise ValueError("len(v) must equal len(y)")
-
-    n = A.size
-    if erasures_idx is None:
-        erasures_idx = []
-    erasures_idx = np.asarray(erasures_idx, dtype=int)
-    if np.any((erasures_idx < 0) | (erasures_idx >= n)):
-        raise ValueError("erasures_idx out of range")
-
-    mask_keep = np.ones(n, dtype=bool)
-    mask_keep[erasures_idx] = False
-
-    A2 = A[mask_keep]
-    v2 = v[mask_keep]
-    y2 = y[mask_keep]
-    n2 = A2.size
-    e = len(erasures_idx)
-
-    if n2 < k:
-        raise ValueError("Too many erasures. Need at least k remaining points.")
-
-    r2 = y2 / v2
-
-    if t_hint is None:
-        t = max(0, (n2 - k) // 2)
-    else:
-        t = min(t_hint, max(0, (n2 - k) // 2))
-
-    if n2 < k + 2 * t:
-        t = max(0, (n2 - k) // 2)
-
-    deg_E = t
-    deg_N = k - 1 + t
-    num_unknowns = (deg_N + 1) + deg_E
-
-    M = gf_zeros(GF, (n2, num_unknowns))
-    b = gf_zeros(GF, n2)
-
-    max_deg = max(deg_N, deg_E)
-    powers = gf_ones(GF, (max_deg + 1, n2))
-    for j in range(1, max_deg + 1):
-        powers[j] = powers[j - 1] * A2
-
-    for j in range(deg_N + 1):
-        M[:, j] = powers[j]
-
-    b = r2
-
-    for j in range(1, deg_E + 1):
-        col = (deg_N + 1) + (j - 1)
-        M[:, col] = -(r2 * powers[j])
-
-    Aug = gf_zeros(GF, (n2, num_unknowns + 1))
-    Aug[:, :num_unknowns] = M
-    Aug[:, -1] = b
-
-    rows, cols_aug = Aug.shape
-    cols = cols_aug - 1
-    pivot_cols = []
-    pivot_count = 0
-    row = 0
-
-    for col in range(cols):
-        if row >= rows:
-            break
-        pivot_row = None
-        for r in range(row, rows):
-            if Aug[r, col] != 0:
-                pivot_row = r
-                break
-        if pivot_row is None:
-            continue
-        if pivot_row != row:
-            Aug[[row, pivot_row]] = Aug[[pivot_row, row]]
-        inv = gf_scalar_one(GF) / Aug[row, col]
-        Aug[row, :] *= inv
-        if row + 1 < rows:
-            below = np.where(Aug[row + 1:, col] != 0)[0]
-            if below.size > 0:
-                below_rows = below + (row + 1)
-                factors = Aug[below_rows, col].reshape(-1, 1)
-                Aug[below_rows, :] -= factors * Aug[row, :]
-        pivot_cols.append(col)
-        pivot_count += 1
-        row += 1
-        if pivot_count == num_unknowns:
-            break
-
-    for r in range(rows):
-        if np.all(Aug[r, :cols] == 0) and Aug[r, cols] != 0:
-            raise ValueError("Welch decoding failure: inconsistent linear system.")
-
-    x = gf_zeros(GF, num_unknowns)
-    for i in range(pivot_count - 1, -1, -1):
-        col = pivot_cols[i]
-        r = i
-        s = Aug[r, cols]
-        if col + 1 < cols:
-            coeffs = Aug[r, col + 1:cols]
-            xs = x[col + 1:cols]
-            if xs.size > 0:
-                s -= np.sum(coeffs * xs)
-        x[col] = s
-
-    N_coeffs = x[:deg_N + 1]
-    E_coeffs = gf_zeros(GF, deg_E + 1)
-    E_coeffs[0] = gf_scalar_one(GF)
-    if deg_E > 0:
-        E_coeffs[1:] = x[deg_N + 1:]
-
-    try:
-        N_poly = galois.Poly(N_coeffs, field=GF, order="asc")
-        E_poly = galois.Poly(E_coeffs, field=GF, order="asc")
-        Q, _ = divmod(N_poly, E_poly)
-        m_coeffs = Q.coeffs(order="asc")
-    except Exception:
-        def trim(a):
-            i = len(a) - 1
-            while i > 0 and a[i] == 0:
-                i -= 1
-            return a[:i + 1]
-
-        N_vec = trim(N_coeffs.copy())
-        E_vec = trim(E_coeffs.copy())
-        degN = len(N_vec) - 1
-        degE = len(E_vec) - 1
-        if degN < degE:
-            m_coeffs = gf_zeros(GF, 1)
-        else:
-            q = gf_zeros(GF, degN - degE + 1)
-            rtmp = N_vec.copy()
-            while len(rtmp) - 1 >= degE and np.any(rtmp != 0):
-                shift = (len(rtmp) - 1) - degE
-                coef = rtmp[-1] / E_vec[-1]
-                q[shift] = coef
-                tmp = gf_zeros(GF, shift + len(E_vec))
-                tmp[shift:] = E_vec * coef
-                rtmp = trim(rtmp - tmp)
-            m_coeffs = q
-
-    m_coeffs = (
-        m_coeffs[:k]
-        if m_coeffs.size >= k
-        else np.concatenate([m_coeffs, gf_zeros(GF, k - m_coeffs.size)])
-    )
-    y_hat = gf_zeros(GF, A.size)
-    power = gf_ones(GF, A.size)
-    for coeff in m_coeffs:
-        y_hat += coeff * power
-        power *= A
-    y_hat *= v
-
-    err_pos = np.where(y_hat != y)[0].tolist()
-    return m_coeffs[:k], y_hat, err_pos
+    """Decode one punctured GRS codeword. Kept for backward compatibility: same
+    arguments and return value (message coefficients, corrected codeword, error
+    positions) as before, now computed with the syndrome decoder in grs_decoder.py.
+    Raises ValueError (GRSDecodingError) when the word cannot be decoded."""
+    return grs_decode_subset(y, k, c_exp, subset_idx=subset_idx, fcr=fcr, v=v, prim=prim,
+                             erasures_idx=erasures_idx, t_hint=t_hint)
 
 def Outer_Decode_grs(consensus_output: List[Tuple[int, np.ndarray]], l_out, M, n_workers=None, show_progress=True):
+    """Decode one packet of the punctured GRS outer code (filtered mode).
+
+    consensus_output: list of (strand_id, payload_bits) for the received strands.
+    Returns the (M, payload_len) binary message matrix, or None if decoding fails.
+    Uses the batched syndrome decoder (grs_decoder.py); n_workers processes share the
+    per-codeword correction step.
+    """
     if not consensus_output:
         return np.empty((0,), dtype=int), np.empty((0, 0), dtype=int)
 
     ids, payloads = zip(*consensus_output)
-    subset_idx = np.fromiter(ids, dtype=int)
-
+    subset_idx = np.fromiter(ids, dtype=np.int64)
     first_len = len(payloads[0])
     if any(len(p) != first_len for p in payloads):
         raise ValueError("All payload vectors must have the same length")
+    if first_len % l_out != 0:
+        raise ValueError("The length of the binary message must be divisible by the block length.")
+    num_symbols = first_len // l_out
 
-    binary_uhats = np.vstack(payloads).astype(int, copy=False)
-
-    decimal_matrix = []
-    for row in binary_uhats:
-        blocks = binary_to_decimal_blocks(row.tolist(), l_out)
-        decimal_matrix.append(blocks)
-
-    D = np.array(decimal_matrix)
-    D_T = D.T
-
-    _ = galois.GF(2**l_out)
-
-    tasks = [(i, D_T[i], M, subset_idx, l_out) for i in range(D_T.shape[0])]
-    decoded_rows = [None] * len(tasks)
-    n_workers = _cap_workers_for_tasks(n_workers, len(tasks))
+    bits = np.vstack(payloads).astype(np.int64, copy=False)
+    weights = 1 << np.arange(l_out - 1, -1, -1, dtype=np.int64)
+    Y = bits.reshape(len(subset_idx), num_symbols, l_out) @ weights   # (n, num_symbols)
 
     try:
-        if n_workers == 1:
-            for task in tqdm(tasks, total=len(tasks), desc="Decoding", disable=not show_progress):
-                row_idx, message = _decode_row_grs(task)
-                decoded_rows[row_idx] = message
-        else:
-            with ProcessPoolExecutor(max_workers=n_workers) as executor:
-                for row_idx, message in tqdm(
-                    executor.map(_decode_row_grs, tasks, chunksize=max(1, len(tasks) // (n_workers * 4))),
-                    total=len(tasks), desc="Decoding", disable=not show_progress
-                ):
-                    decoded_rows[row_idx] = message
-    except Exception:
-        try:
-            for task in tqdm(tasks, total=len(tasks), desc="Decoding", disable=not show_progress):
-                row_idx, message = _decode_row_grs(task)
-                decoded_rows[row_idx] = message
-        except Exception:
-            return None
+        decoder = BatchGRSDecoder(subset_idx, M, c_exp=l_out)
+        msg = decoder.decode(Y, n_workers=_normalize_worker_count(n_workers), show_progress=show_progress)
+    except (GRSDecodingError, ValueError, NotImplementedError):
+        return None
 
-    decoded_matrix = np.array(decoded_rows).T
-
-    final_binary_matrix = []
-    for row in decoded_matrix:
-        binary_blocks = decimal_to_binary_blocks(row.tolist(), l_out)
-        binary_row = [int(bit) for bin_str in binary_blocks for bit in bin_str]
-        final_binary_matrix.append(binary_row)
-
-    return np.array(final_binary_matrix)
+    msg = np.asarray(msg, dtype=np.int64)
+    out = (msg[:, :, None] >> np.arange(l_out - 1, -1, -1, dtype=np.int64)) & 1
+    return out.reshape(M, num_symbols * l_out).astype(int)
 
 # -----------------------------
 # Helpers
@@ -895,6 +823,13 @@ def decode(
     input_path=None,
     processes=None,
     return_details=False,
+    decoding_mode="single-read",
+    Pd=None,
+    Pi=None,
+    Ps=None,
+    multi_read_processes=1,
+    decoding_depths=None,
+    soft_fallback=True,
 ):
     """
     Decode DNA file from a TXT file with multi-packet support.
@@ -910,13 +845,43 @@ def decode(
         file_name (str): Name of the text file to decode (e.g., "encoded_file.txt").
         input_path (str or Path, optional): Folder where the file is located.
                                             Defaults to current working directory.
-        processes (int, optional): Total process budget for parallel decoding.
+        processes (int, optional): Total process budget for parallel decoding
+                                   (default: all available CPU cores). In "multi-read" mode,
+                                   processes // multi_read_processes clusters are decoded at the same time.
         return_details (bool): Return a diagnostics dictionary instead of only success.
+        decoding_mode (str): "single-read" (default) decodes every read independently; "multi-read" decodes
+                             clusters of reads of the same sequence jointly. The input is used as clusters
+                             when it starts with a ">cluster_" header line, otherwise the reads are clustered
+                             with CD-HIT (cd-hit-est must be on PATH). Requires a file encoded with markers
+                             and an inner code, and Pd, Pi and Ps.
+        Pd, Pi, Ps (float, optional): Channel deletion, insertion and substitution probabilities for the inner
+                             decoder; required in "multi-read" mode, optional in "single-read" mode
+                             (estimated from each read when not given).
+        multi_read_processes (int): (default 1) Processes used within the multi-read decoding of one cluster
+                             (BCJR of each read, block maximum likelihood of each group); only used in
+                             "multi-read" mode.
+        decoding_depths (list of int, optional): Search depths of the offset-pattern inner decoder
+                             (default [1, 1, 0, 0, 0]); only for files encoded without markers and with an
+                             inner code (the inner code then uses marker period 0).
+        soft_fallback (bool): Files encoded with markers: when the inner marker decoder fails on a read,
+                             decode it again with the soft decoder (BCJR + Chase). Default True.
     
     Note:
         The random seed is automatically read from encoding_params.json.
         No manual seed input is required.
     """
+    if decoding_mode not in ("single-read", "multi-read"):
+        raise ValueError(f"decoding_mode must be 'single-read' or 'multi-read', got {decoding_mode!r}.")
+    rates = _resolve_explicit_decoder_error_rates(Pd=Pd, Pi=Pi, Ps=Ps)
+    if decoding_mode == "multi-read" and rates is None:
+        raise ValueError("Multi-read decoding requires Pd, Pi, and Ps.")
+    multi_read = decoding_mode == "multi-read"
+    if multi_read:
+        multi_read_processes = _check_multi_read_processes(multi_read_processes)
+    elif multi_read_processes != 1:
+        warnings.warn(f"multi_read_processes={multi_read_processes} has no effect in single-read mode; it only "
+                      "applies to multi-read decoding.", UserWarning, stacklevel=2)
+
     inner_decoding_time = 0.0
     total_decoding_time = 0.0
     dmin = 5
@@ -939,13 +904,37 @@ def decode(
     q = params["q"]
     l_out = params["l_out"]
     l_in = params["l_in"]
-    c1 = params["inner_redundancy"]
+    c1 = metadata_value(params, "inner_guess_parities", "inner_redundancy")
     outer_rate = params.get("outer_rate")
     filtered = params["filtered"]
     useMarker = params["useMarker"]
     original_extension = params["original_extension"]
     seed = params.get("seed")
+    # inner-code check-parity layout; files without the key were encoded in protected mode
+    check_parity_mode = params.get("check_parity_mode", "protected")
+    if check_parity_mode not in ("protected", "unprotected"):
+        raise ValueError(f"Unsupported check_parity_mode in encoding_params.json: {check_parity_mode!r}")
+    c2 = int(params.get("inner_check_parities", 1))
+    if c2 < 1 or (check_parity_mode == "protected" and c2 != 1):
+        raise ValueError(f"Unsupported inner_check_parities={c2} for check_parity_mode={check_parity_mode!r}")
     
+    if multi_read and (not useMarker or c1 == 0):
+        raise ValueError(
+            "Multi-read decoding needs a file encoded with markers (useMarker=True) and an inner code "
+            "(inner_guess_parities > 0)."
+        )
+
+    # Offset-pattern search depths: only the inner decoder without markers (marker period 0) uses them
+    inner_depths = DEFAULT_DECODING_DEPTHS
+    if decoding_depths is not None:
+        if useMarker:
+            raise ValueError("decoding_depths can only be set when marker_period=0: this file was encoded with "
+                             "markers (inner marker period 2).")
+        if c1 == 0:
+            raise ValueError("decoding_depths has no effect: this file was encoded without an inner code "
+                             "(inner_guess_parities=0).")
+        inner_depths = check_decoding_depths(decoding_depths)
+
     if seed is None:
         raise ValueError(
             "Random seed not found in encoding parameters. "
@@ -993,37 +982,77 @@ def decode(
         raise FileNotFoundError(f"File to decode not found: {file_path}")
 
     with file_path.open("r", encoding="utf-8") as f:
+        raw_lines = f.read().splitlines()
+
+    clusters = None
+    cluster_source = None
+    clusters_path = None
+    if clustering.is_clustered(raw_lines):
+        clusters = clustering.parse_clusters(raw_lines)
+        cluster_source = "input"
+        consensuses = [read for reads in clusters for read in reads]
+        if not multi_read:
+            clusters = None          # single-read: the cluster headers are ignored
+    else:
         consensuses = [
             line.strip()
-            for line in f
+            for line in raw_lines
             if line.strip() and not line.lstrip().startswith("#")
         ]
 
     print(f"Loaded {len(consensuses)} sequences from {file_path}")
 
     start_time = time.perf_counter()
+    if multi_read and clusters is None:
+        print("Clustering reads with CD-HIT...")
+        clusters = clustering.cluster_with_cdhit(consensuses, processes=processes)
+        cluster_source = "cd-hit"
+        clusters_path = os.path.join(os.getcwd(), "clusters_cdhit.txt")
+        clustering.write_clusters(clusters, clusters_path)
+        print(f"  {len(clusters)} clusters saved to {clusters_path}")
+    elif multi_read:
+        print(f"Using the {len(clusters)} clusters given in the input file")
+
     per_strand_profile_summary = None
-    profile_mode = "estimated" if c1 != 0 and useMarker else "not_applicable"
+    cluster_summary = None
+    if c1 != 0 and useMarker:
+        profile_mode = "explicit" if rates is not None else "estimated"
+    else:
+        profile_mode = "not_applicable"
 
     if is_multipacket:
         print("Inner decoding all DNA sequences...")
-        if c1 != 0:
+        if multi_read:
+            inner_decoding_time, uhats, per_strand_profile_summary, cluster_summary = parallel_decode_multiread(
+                clusters,
+                n, l_in, N, K, c1, marker_period, q, rates, seed,
+                n_workers=processes,
+                check_parity_mode=check_parity_mode, c2=c2,
+                multi_read_processes=multi_read_processes, soft_fallback=bool(soft_fallback),
+            )
+        elif c1 != 0:
             if useMarker:
                 inner_decoding_time, uhats, per_strand_profile_summary = parallel_decode_realtime(
                     consensuses,
                     n, l_in, N, K, c1, marker_period, q,
                     n_workers=processes,
+                    check_parity_mode=check_parity_mode, c2=c2, rates=rates,
+                    soft_fallback=bool(soft_fallback),
                 )
             else:
                 len_last = (k - 1) % l_in + 1
-                lim = 6
-                lambda_depths = [0] * lim
-                lambda_depths[0] = 1
+                lambda_depths = list(inner_depths)   # search limit = number of depths
+                lim = len(lambda_depths)
 
                 cache_dir = os.path.join(os.path.expanduser("~"), ".mgcp_cache")
                 os.makedirs(cache_dir, exist_ok=True)
+                # unprotected: patterns also cover the in-stream check block (extra=1);
+                # the protected cache key is unchanged, so existing cache files stay valid
+                extra = c2 if check_parity_mode == "unprotected" else 0
                 cache_key = _get_cache_key(
                     lambda_depths=lambda_depths, K=K, len_last=len_last, lim=lim, c1=c1,
+                    pattern_order="gcplus",
+                    **({"extra": extra} if extra else {}),
                 )
                 cache_file = os.path.join(cache_dir, f"patterns_{cache_key}.pkl")
                 if os.path.exists(cache_file):
@@ -1031,14 +1060,15 @@ def decode(
                         Patterns = pickle.load(f)
                     print(f"[cache] Loaded precomputed patterns from {cache_file}")
                 else:
-                    Patterns = preCompute_Patterns(lambda_depths, K, len_last, lim, c1)
+                    Patterns = preCompute_Patterns(lambda_depths, K, len_last, lim, c1, extra)
                     with open(cache_file, "wb") as f:
                         pickle.dump(Patterns, f)
                     print(f"[cache] Saved new precomputed patterns to {cache_file}")
 
                 inner_decoding_time, uhats = parallel_decode_GCP(
                     consensuses, n, k, l_in, N, K, c1, q, len_last, lim,
-                    Patterns, codebook, dmin, opt=False, n_workers=processes
+                    Patterns, codebook, dmin, opt=False, n_workers=processes,
+                    check_parity_mode=check_parity_mode, c2=c2,
                 )
         else:
             inner_start_time = time.perf_counter()
@@ -1099,22 +1129,37 @@ def decode(
 
     else:
         print("Inner decoding...")
-        if c1 != 0:
+        if multi_read:
+            inner_decoding_time, uhats, per_strand_profile_summary, cluster_summary = parallel_decode_multiread(
+                clusters,
+                n, l_in, N, K, c1, marker_period, q, rates, seed,
+                n_workers=processes,
+                check_parity_mode=check_parity_mode, c2=c2,
+                multi_read_processes=multi_read_processes, soft_fallback=bool(soft_fallback),
+            )
+        elif c1 != 0:
             if useMarker:
                 inner_decoding_time, uhats, per_strand_profile_summary = parallel_decode_realtime(
                     consensuses,
                     n, l_in, N, K, c1, marker_period, q,
                     n_workers=processes,
+                    check_parity_mode=check_parity_mode, c2=c2, rates=rates,
+                    soft_fallback=bool(soft_fallback),
                 )
             else:
                 len_last = (k - 1) % l_in + 1
-                lim = 6
-                lambda_depths = [0] * lim
+                lambda_depths = list(inner_depths)   # search limit = number of depths
+                lim = len(lambda_depths)
 
                 cache_dir = os.path.join(os.path.expanduser("~"), ".mgcp_cache")
                 os.makedirs(cache_dir, exist_ok=True)
+                # unprotected: patterns also cover the in-stream check block (extra=1);
+                # the protected cache key is unchanged, so existing cache files stay valid
+                extra = c2 if check_parity_mode == "unprotected" else 0
                 cache_key = _get_cache_key(
                     lambda_depths=lambda_depths, K=K, len_last=len_last, lim=lim, c1=c1,
+                    pattern_order="gcplus",
+                    **({"extra": extra} if extra else {}),
                 )
                 cache_file = os.path.join(cache_dir, f"patterns_{cache_key}.pkl")
                 if os.path.exists(cache_file):
@@ -1122,14 +1167,15 @@ def decode(
                         Patterns = pickle.load(f)
                     print(f"[cache] Loaded precomputed patterns from {cache_file}")
                 else:
-                    Patterns = preCompute_Patterns(lambda_depths, K, len_last, lim, c1)
+                    Patterns = preCompute_Patterns(lambda_depths, K, len_last, lim, c1, extra)
                     with open(cache_file, "wb") as f:
                         pickle.dump(Patterns, f)
                     print(f"[cache] Saved new precomputed patterns to {cache_file}")
 
                 inner_decoding_time, uhats = parallel_decode_GCP(
                     consensuses, n, k, l_in, N, K, c1, q, len_last, lim,
-                    Patterns, codebook, dmin, opt=False, n_workers=processes
+                    Patterns, codebook, dmin, opt=False, n_workers=processes,
+                    check_parity_mode=check_parity_mode, c2=c2,
                 )
         else:
             inner_start_time = time.perf_counter()
@@ -1186,11 +1232,12 @@ def decode(
     if return_details:
         return {
             "success": bool(success),
+            "decoding_mode": decoding_mode,
             "profile_mode": profile_mode,
-            "Pd": None,
-            "Pi": None,
-            "Ps": None,
-            "Pe": None,
+            "Pd": rates[0] if rates is not None else None,
+            "Pi": rates[1] if rates is not None else None,
+            "Ps": rates[2] if rates is not None else None,
+            "Pe": sum(rates) if rates is not None else None,
             "calibration": None,
             "calibration_time_sec": 0.0,
             "per_strand_profile_summary": per_strand_profile_summary,
@@ -1198,5 +1245,10 @@ def decode(
             "total_decoding_time_sec": total_decoding_time,
             "decoded_path": decoded_path,
             "sequence_count": len(consensuses),
+            "cluster_source": cluster_source if multi_read else None,
+            "clusters_path": clusters_path,
+            "cluster_summary": cluster_summary,
+            **({"decoding_depths": list(inner_depths)} if c1 != 0 and not useMarker else {}),
+            **({"soft_fallback": bool(soft_fallback)} if c1 != 0 and useMarker else {}),
         }
     return success

@@ -31,7 +31,7 @@ OUTPUT_DIR = "output"
 
 input_file_size = 15000  # in Bytes
 max_length = 152
-inner_redundancy = 4
+inner_guess_parities = 4
 outer_rate = 0.8
 Pe = 0.05 # total channel error rate
 Pd, Pi, Ps = 0.447 * Pe, 0.026 * Pe, 0.527 * Pe  # del, ins, subs rates
@@ -55,7 +55,7 @@ if __name__ == "__main__":
       mgcp.dna.codec.encode(
          original_filename,
          max_length,
-         inner_redundancy,
+         inner_guess_parities,
          outer_rate,
          input_path=None,
          useMarker=True,

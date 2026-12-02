@@ -1,4 +1,6 @@
 from .GCP_Decode_binary import GCP_Decode_binary_brute
+from mgcp.utils.compat import metadata_value
+from mgcp.utils.decoding_depths import DEFAULT_DECODING_DEPTHS, resolve_decoding_depths
 from .MGCP_Decode_Binary_p1 import MGCP_Decode_Binary_p1
 from .MGCP_Decode_Binary_p2 import MGCP_Decode_Binary_p2
 from .preCompute_Patterns import preCompute_Patterns
@@ -18,24 +20,28 @@ _CACHE_DIR = os.path.join(os.path.expanduser("~"), ".mgcp_cache")
 os.makedirs(_CACHE_DIR, exist_ok=True)
 
 
-def _patterns_cache_key(l, K, len_last, lim, parities_count, lambda_depths):
-    key = pickle.dumps((l, K, len_last, lim, parities_count, lambda_depths))
+def _patterns_cache_key(l, K, len_last, lim, guess_parities_count, lambda_depths, extra=0):
+    # "gcplus-order": patterns are sorted in the GC+ order (cache files from the old order are not reused)
+    params = (l, K, len_last, lim, guess_parities_count, lambda_depths, "gcplus-order")
+    if extra:
+        params = params + (extra,)
+    key = pickle.dumps(params)
     return hashlib.sha256(key).hexdigest()[:16]
 
 
 @lru_cache(maxsize=16)
-def _get_patterns_cached(l, K, len_last, lim, parities_count, lambda_depths_tuple):
+def _get_patterns_cached(l, K, len_last, lim, guess_parities_count, lambda_depths_tuple, extra=0):
     """Memory + disk cached Patterns loader."""
     lambda_depths = list(lambda_depths_tuple)
 
-    key = _patterns_cache_key(l, K, len_last, lim, parities_count, lambda_depths)
+    key = _patterns_cache_key(l, K, len_last, lim, guess_parities_count, lambda_depths, extra)
     cache_file = os.path.join(_CACHE_DIR, f"patterns_{key}.pkl")
 
     if os.path.exists(cache_file):
         with open(cache_file, "rb") as f:
             return pickle.load(f)
 
-    Patterns = preCompute_Patterns(lambda_depths, K, len_last, lim, parities_count)
+    Patterns = preCompute_Patterns(lambda_depths, K, len_last, lim, guess_parities_count, extra)
 
     with open(cache_file, "wb") as f:
         pickle.dump(Patterns, f)
@@ -83,20 +89,27 @@ def _binary_list(sequence):
     return values
 
 
-def _decode_once(corrupted_sequence, metadata, profile):
+def _decode_once(corrupted_sequence, metadata, profile, decoding_depths=DEFAULT_DECODING_DEPTHS):
     corrupted_sequence = _binary_list(corrupted_sequence)
     l = metadata["l"]
-    parities_count = metadata["parities_count"]
+    guess_parities_count = metadata_value(metadata, "guess_parities_count", "parities_count")
     marker_period = metadata["marker_period"]
     n = metadata["n"]
     k = metadata["k"]
     N = metadata["N"]
     K = metadata["K"]
     q = metadata["q"]
+    # Metadata without the key (older files, codec-built metadata) = original protected mode
+    check_parity_mode = metadata.get("check_parity_mode", "protected")
+    if check_parity_mode not in ("protected", "unprotected"):
+        raise ValueError(f"Unsupported check_parity_mode: {check_parity_mode!r}")
+    # Number of check parities (c2); metadata without the key = 1
+    c2 = int(metadata.get("check_parities_count", 1))
+    if c2 < 1 or (check_parity_mode == "protected" and c2 != 1):
+        raise ValueError(f"Unsupported check_parities_count={c2} for check_parity_mode={check_parity_mode!r}")
 
     codebook = load_codebook_binary()
     dmin = 5
-    c2 = 1
     maxSize = 1000
     Pd, Pi, Ps = profile
     P0 = 0.5
@@ -104,26 +117,31 @@ def _decode_once(corrupted_sequence, metadata, profile):
     match marker_period:
         case 0:
             len_last = (k - 1) % l + 1
-            lim = 5
-            lambda_depths = (1, 1, 0, 0, 0)
+            # Offset-pattern search: depth per net length difference; the search limit is the list length
+            lambda_depths = tuple(decoding_depths)
+            lim = len(lambda_depths)
 
-            Patterns = _get_patterns_cached(l, K, len_last, lim, parities_count, lambda_depths)
+            extra = c2 if check_parity_mode == "unprotected" else 0
+            Patterns = _get_patterns_cached(l, K, len_last, lim, guess_parities_count, lambda_depths, extra)
 
             decoded_message, _ = GCP_Decode_binary_brute(
-                corrupted_sequence, n, k, l, N, K, parities_count,
-                q, len_last, lim, Patterns, codebook, dmin, opt=False
+                corrupted_sequence, n, k, l, N, K, guess_parities_count,
+                q, len_last, lim, Patterns, codebook, dmin, opt=False,
+                check_parity_mode=check_parity_mode, c2=c2
             )
 
         case 1:
             decoded_message = MGCP_Decode_Binary_p1(
-                corrupted_sequence, n, l, N, K, parities_count, c2, q, maxSize,
-                P0, Pd, Pi, Ps, codebook, dmin
+                corrupted_sequence, n, l, N, K, guess_parities_count, c2, q, maxSize,
+                P0, Pd, Pi, Ps, codebook, dmin,
+                check_parity_mode=check_parity_mode
             )
 
         case 2:
             decoded_message = MGCP_Decode_Binary_p2(
-                corrupted_sequence, n, l, N, K, parities_count, c2, q, maxSize,
-                2, P0, Pd, Pi, Ps, codebook, dmin
+                corrupted_sequence, n, l, N, K, guess_parities_count, c2, q, maxSize,
+                2, P0, Pd, Pi, Ps, codebook, dmin,
+                check_parity_mode=check_parity_mode
             )
 
         case _:
@@ -165,6 +183,18 @@ def _profile_from_length_drift_floor(received_length, expected_length):
     }
 
 
+def _soft_decode(sequence, metadata, profile):
+    """Soft decoding of one binary sequence (BCJR + Chase, shared with mgcp.dna.multiread); None if it fails."""
+    from mgcp.dna import multiread          # loaded only when the soft decoder is used
+    check_parity_mode = metadata.get("check_parity_mode", "protected")
+    c2 = int(metadata.get("check_parities_count", 1))
+    bits, _ = multiread.decode_reads(
+        [sequence], metadata["K"], metadata_value(metadata, "guess_parities_count", "parities_count"), c2,
+        check_parity_mode, *profile, codebook=load_codebook_binary(), n=metadata["n"],
+        marker_period=metadata["marker_period"], kind="binary", l=int(metadata["l"]))
+    return bits
+
+
 def decode(
     corrupted_sequence,
     metadata=None,
@@ -173,14 +203,25 @@ def decode(
     Pi=None,
     Ps=None,
     return_diagnostics=False,
+    decoding_depths=None,
+    soft_fallback=True,
 ):
-    """Decode an MGC+ binary sequence."""
+    """Decode an MGC+ binary sequence.
+
+    decoding_depths: (optional, marker period 0 only) search depths of the offset-pattern decoder,
+    default [1, 1, 0, 0, 0]; entry d is used when the received sequence is d bits longer or shorter
+    than expected, and the list length is the largest such difference searched.
+    soft_fallback: (default True; marker periods 1 and 2 with l = 7 or 8 only) when the marker decoder fails, decode
+    the sequence again with the soft decoder (BCJR + Chase decoding of the Reed-Solomon code).
+    """
     if metadata is None:
         meta_path = meta_path or os.path.join(os.getcwd(), "mgcp_encode_meta.json")
         if not os.path.exists(meta_path):
             raise FileNotFoundError("Metadata not found.")
         with open(meta_path, "r", encoding="utf-8") as f:
             metadata = json.load(f)
+
+    depths = resolve_decoding_depths(decoding_depths, metadata["marker_period"])
 
     normalized = _binary_string(_binary_list(corrupted_sequence))
     explicit_profile = _resolve_explicit_decoder_error_rates(Pd=Pd, Pi=Pi, Ps=Ps)
@@ -194,7 +235,14 @@ def decode(
         drift_diagnostics = {}
         mode = "explicit"
 
-    decoded_message = _decode_once(normalized, metadata, profile)
+    decoded_message = _decode_once(normalized, metadata, profile, depths)
+    soft_applies = metadata["marker_period"] in (1, 2) and int(metadata["l"]) in (7, 8)
+    soft_used = False
+    if not decoded_message and soft_fallback and soft_applies:
+        soft_used = True
+        soft_message = _soft_decode(normalized, metadata, profile)
+        if soft_message is not None:
+            decoded_message = soft_message
     diagnostics = {
         "mode": mode,
         "selected_profile": {
@@ -203,6 +251,11 @@ def decode(
             "Ps": profile[2],
         },
         "estimated_Pe": sum(profile),
+        "check_parity_mode": metadata.get("check_parity_mode", "protected"),
+        "check_parities_count": int(metadata.get("check_parities_count", 1)),
+        **({"decoding_depths": list(depths)} if metadata["marker_period"] == 0 else {}),
+        "soft_fallback": bool(soft_fallback) and soft_applies,
+        "decoder": "soft" if soft_used else "marker",
         **drift_diagnostics,
     }
 
