@@ -3,15 +3,17 @@
 Used for multi-read decoding of DNA sequences, and as the soft fallback of the single-read decoders
 (DNA and binary) when the hard marker decoder fails.
 
-1. A BCJR pass over the drift trellis of each read (marker symbols fixed, other symbols free) gives
-   per-symbol probabilities. The reads' probabilities are multiplied, and a second BCJR pass uses the
-   product as prior. The second pass also gives each read's drift at the end of every marked group,
-   which cuts the read into one segment per group.
-2. Block maximum likelihood: for every group (its blocks and their marker, or the unmarked final block or
-   group of blocks) the most probable candidates are scored against all reads' segments, giving a
-   probability distribution for each Reed-Solomon symbol. In protected mode the check-parity codeword at
-   the end of the sequence is scored against the whole check-parity codebook.
-3. Chase decoding of the Reed-Solomon code (mgcp.utils.chase): the e least reliable symbols are erased and
+1. Block detector: one BCJR pass over the drift trellis of each read (marker symbols fixed, other symbols
+   uniform) gives the joint likelihood of every value of every Reed-Solomon symbol: the symbol's channel
+   symbols are run through the trellis fixed to that value, between the forward and backward probabilities at
+   the symbol's boundaries (summed over the drifts there). With several reads, the pass is repeated once per
+   read with a prior from the other reads (exchange): the product of their symbol likelihoods, marginalized to
+   each channel symbol. A read's likelihood of a symbol leaves out that symbol's own prior, so no read's
+   evidence enters its own score. The reads' likelihoods (of the exchange pass) are multiplied. In
+   protected mode the check-parity codeword at the end of the sequence is scored against the whole
+   check-parity codebook, on each read's tail segment (cut at the drift the pass estimates at the last
+   marker).
+2. Chase decoding of the Reed-Solomon code (mgcp.utils.chase): the e least reliable symbols are erased and
    test vectors are tried in order of probability; the first one decoding to a word with
    erasures + 2 * errors <= c1 is accepted (the c2 check parities are kept for detection).
 
@@ -22,13 +24,11 @@ uniformly).
 
 Products over reads are rescaled at every step, so they do not underflow with many reads.
 
-Within one sequence, the BCJR of each read (both passes) and the block maximum likelihood of each group can run
-in parallel worker processes (`processes` > 1). The results are identical to the sequential decoder. The pool
-is created on first use, reused by later calls in the same process, rebuilt when the requested size changes and
-shut down when the process exits.
+Within one sequence, the BCJR of each read can run in parallel worker processes (`processes` > 1). The results
+are identical to the sequential decoder. The pool is created on first use, reused by later calls in the same
+process, rebuilt when the requested size changes and shut down when the process exits.
 """
 import atexit
-import heapq
 import math
 import multiprocessing.util
 import os
@@ -46,7 +46,6 @@ MARKER_PERIODS = (1, 2)
 MARKER_PERIOD = 2              # default marker period
 MAX_READS = 50                 # reads used per sequence; more are subsampled at random
 MAX_TEST_VECTORS = 5000        # Chase test vectors per sequence
-CANDIDATES_PER_BLOCK = 512     # candidates scored per group in the block maximum-likelihood step
 DNA_TO_QUAT = {"A": 0, "T": 1, "C": 2, "G": 3}
 _MARKER = np.array([0, 2], dtype=np.int64)       # 'A', 'C'
 _BLOCK_NT = SUPPORTED_L // 2                      # 4 nt per RS symbol
@@ -144,27 +143,28 @@ def _branch(read, i, df, db, x, ps, pd, pi, doff, A):
 
 
 @njit(cache=True)
-def _bcjr(read, n_cw, pxi, fixed, pd, ps, pi, bounds, A):
-    """Forward-backward over the drift trellis of one read.
+def _block_bcjr(read, n_cw, pxi, fixed, pd, ps, pi, bounds, A, starts, digits):
+    """Forward-backward over the drift trellis of one read, returning the joint likelihood of every value of every
+    RS symbol (rows normalized) and the most likely drift at each codeword boundary in `bounds`.
 
     pxi: (n_cw, A) prior per codeword symbol; fixed[i] >= 0 marks a known (marker) symbol.
-    Returns the per-symbol probabilities (without the symbol's own prior) and the most likely drift at each
-    codeword boundary in `bounds`.
-    """
+
+    starts: position of the first channel symbol of each RS symbol; digits: (2^l, symbol length) channel
+    symbols of each RS symbol value. The likelihood of value s of the RS symbol starting at position a is
+    sum over drifts d, d' of alpha_a(d) * T(d, d'; s) * beta_{a+B}(d'), where T runs the symbol's channel
+    symbols fixed to the digits of s through the trellis. It excludes the symbol's own prior and sums over the
+    alignments at both symbol boundaries."""
     dff = read.shape[0] - n_cw
     doff = int(5 * math.sqrt(n_cw * pd / (1 - pd)))
     doff = doff if doff > abs(dff) else 2 * doff
     doff = abs(dff) + 10 if doff < abs(dff) else doff
     doff = 30 if doff < 30 else doff
     nd = 2 * doff + 1
-
     alpha = np.zeros((n_cw + 1, nd))
     beta = np.zeros((n_cw + 1, nd))
     gamma = np.zeros((n_cw + 1, nd, 3, A))           # gamma[i, db, df - db + 1, x]
     alpha[0, doff] = 1.0
     beta[n_cw, dff + doff] = 1.0
-    app = np.zeros((n_cw, A))
-
     for i in range(1, n_cw + 1):
         f = fixed[i - 1]
         for db in range(nd):
@@ -187,7 +187,6 @@ def _bcjr(read, n_cw, pxi, fixed, pd, ps, pi, bounds, A):
         s = alpha[i].sum()
         if s > 0:
             alpha[i] /= s
-
     for i in range(n_cw, 0, -1):
         f = fixed[i - 1]
         for df in range(nd):
@@ -200,22 +199,51 @@ def _bcjr(read, n_cw, pxi, fixed, pd, ps, pi, bounds, A):
                     continue
                 if f < 0:
                     for x in range(A):
-                        g = gamma[i, db, t, x]
-                        beta[i - 1, db] += g * b * pxi[i - 1, x]
-                        app[i - 1, x] += alpha[i - 1, db] * g * b
+                        beta[i - 1, db] += gamma[i, db, t, x] * b * pxi[i - 1, x]
                 else:
-                    g = gamma[i, db, t, f]
-                    beta[i - 1, db] += g * b
-                    app[i - 1, f] += alpha[i - 1, db] * g * b
+                    beta[i - 1, db] += gamma[i, db, t, f] * b
         s = beta[i - 1].sum()
         if s > 0:
             beta[i - 1] /= s
-
     offsets = np.zeros(bounds.shape[0], dtype=np.int64)
     for j in range(bounds.shape[0]):
-        b = bounds[j]
-        offsets[j] = np.argmax(alpha[b] * beta[b]) - doff
-    return app, offsets
+        offsets[j] = np.argmax(alpha[bounds[j]] * beta[bounds[j]]) - doff
+    nb = starts.shape[0]
+    Q, blk = digits.shape
+    out = np.zeros((nb, Q))
+    # Values are taken in the order of `digits` (most significant channel symbol first), so consecutive values
+    # share a prefix: buf[k] holds alpha pushed through the first k channel symbols of the current value, and
+    # only the steps after the first changed symbol are recomputed (sum over k of A^k steps per RS symbol
+    # instead of B * 2^l; the same arithmetic as a full recomputation).
+    buf = np.empty((blk + 1, nd))
+    for j in range(nb):
+        start = starts[j]
+        buf[0, :] = alpha[start]
+        for v in range(Q):
+            k0 = 0
+            if v > 0:
+                while k0 < blk and digits[v, k0] == digits[v - 1, k0]:
+                    k0 += 1
+            for k in range(k0, blk):
+                nxt = buf[k + 1]
+                nxt[:] = 0.0
+                i = start + k + 1
+                x = digits[v, k]
+                for db in range(nd):
+                    c = buf[k, db]
+                    if c == 0.0:
+                        continue
+                    for t in range(3):
+                        df = db + t - 1
+                        if 0 <= df < nd:
+                            nxt[df] += c * gamma[i, db, t, x]
+            out[j, v] = np.dot(buf[blk], beta[start + blk])
+        z = out[j].sum()
+        if z > 0:
+            out[j] /= z
+        else:
+            out[j, :] = 1.0 / Q
+    return out, offsets
 
 
 def _product_over_reads(apps):
@@ -232,86 +260,8 @@ def _product_over_reads(apps):
 
 
 # ============================================================
-#               Block maximum likelihood
+#               Check-parity codeword (protected mode)
 # ============================================================
-
-@njit(cache=True)
-def _to_digits(num, n, A):
-    out = np.zeros(n, dtype=np.int64)
-    for i in range(n):
-        out[i] = num % A
-        num //= A
-    return out
-
-
-@njit(cache=True)
-def _from_digits(d, A):
-    v = 0
-    p = 1
-    for i in range(d.shape[0]):
-        v += d[i] * p
-        p *= A
-    return v
-
-
-@njit(cache=True)
-def _symbol(d, start, nb, A):
-    """RS symbol value of the nb symbols d[start:start + nb] (first one most significant)."""
-    v = 0
-    for i in range(nb):
-        v = v * A + d[start + i]
-    return v
-
-
-@njit(cache=True)
-def _top_k(apps, L, A):
-    """The L most probable combinations of len(apps) independent symbols (heap search).
-    Returns their probabilities and indices (symbol i is base-A digit i, least significant first)."""
-    n = apps.shape[0]
-    order = np.empty((n, A), dtype=np.int64)
-    vals = np.empty((n, A))
-    for i in range(n):
-        o = np.argsort(apps[i])[::-1]
-        for r in range(A):
-            order[i, r] = o[r]
-            vals[i, r] = apps[i, o[r]]
-    total = A ** n
-    if L > total:
-        L = total
-    top_values = np.empty(L)
-    top_indices = np.empty(L, dtype=np.int64)
-    start = 1.0
-    for i in range(n):
-        start *= vals[i, 0]
-    heap = [(-start, 0)]
-    visited = {0}
-    count = 0
-    while count < L and len(heap) > 0:
-        neg, code = heapq.heappop(heap)
-        idx = _to_digits(code, n, A)
-        value = -neg
-        top_values[count] = value
-        orig = np.empty(n, dtype=np.int64)
-        for d in range(n):
-            orig[d] = order[d, idx[d]]
-        top_indices[count] = _from_digits(orig, A)
-        count += 1
-        for d in range(n):
-            if idx[d] < A - 1:
-                new = idx.copy()
-                new[d] += 1
-                c = _from_digits(new, A)
-                if c not in visited:
-                    visited.add(c)
-                    if vals[d, idx[d]] > 0:
-                        nv = value / vals[d, idx[d]] * vals[d, new[d]]
-                    else:
-                        nv = 1.0
-                        for e in range(n):
-                            nv *= vals[e, new[e]]
-                    heapq.heappush(heap, (-nv, c))
-    return top_values[:count], top_indices[:count]
-
 
 @njit(cache=True)
 def _rescaled_product(lk):
@@ -331,41 +281,6 @@ def _rescaled_product(lk):
     if s > 0:
         return out / s
     return np.full(C, 1.0 / C)
-
-
-@njit(cache=True)
-def _block_ml(seg_data, seg_start, apps, suffix, pd, ps, pi, L, A):
-    """Probabilities of the L most probable candidates for a group of len(apps) symbols followed by the
-    known symbols `suffix`, given every read's segment (seg_data[seg_start[t]:seg_start[t + 1]])."""
-    n = apps.shape[0]
-    R = seg_start.shape[0] - 1
-    values, indexes = _top_k(apps, L, A)
-    C = values.shape[0]
-    lk = np.zeros((R, C))
-    cw = np.empty(n + suffix.shape[0], dtype=np.int64)
-    for c in range(C):
-        d = _to_digits(indexes[c], n, A)
-        for i in range(n):
-            cw[i] = d[i]
-        for i in range(suffix.shape[0]):
-            cw[n + i] = suffix[i]
-        pr = values[c] ** (1.0 / R)
-        for t in range(R):
-            lk[t, c] = _likelihood(seg_data[seg_start[t]:seg_start[t + 1]], cw, pd, ps, pi, A) * pr
-    return indexes, _rescaled_product(lk)
-
-
-@njit(cache=True)
-def _group_symbols(indexes, probs, n_blocks, nb, A):
-    """Distribution of each of the group's RS symbols (n_blocks x A^nb) from its candidates."""
-    out = np.zeros((n_blocks, A ** nb))
-    for c in range(indexes.shape[0]):
-        d = _to_digits(indexes[c], n_blocks * nb, A)
-        for b in range(n_blocks):
-            out[b, _symbol(d, b * nb, nb, A)] += probs[c]
-    for b in range(n_blocks):
-        out[b] /= out[b].sum()
-    return out
 
 
 @njit(cache=True)
@@ -470,21 +385,39 @@ def _codebook_array(codebook, kind, l=SUPPORTED_L):
     return np.array([[int(b) for b in w] for w in codebook[:2 ** l]], dtype=np.int64)
 
 
-def _bcjr_task(args):
-    read, n_cw, pxi, fixed, pd, ps, pi, bounds, A = args
-    return _bcjr(read, n_cw, pxi, fixed, pd, ps, pi, bounds, A)
+def _block_task(args):
+    return _block_bcjr(*args)
 
 
-def _group_task(args):
-    """Block maximum likelihood of one group: the distribution of each of its RS symbols."""
-    data, starts, apps, pd, ps, pi, codebook, suffix, n_blocks, nb, A = args
-    if codebook is not None:
-        return (_codebook_ml(data, starts, apps, codebook, pd, ps, pi, A),)
-    idx, probs = _block_ml(data, starts, apps, suffix, pd, ps, pi, CANDIDATES_PER_BLOCK, A)
-    return tuple(_group_symbols(idx, probs, n_blocks, nb, A))
+def _exchange_priors(results, base, starts, digits):
+    """Multi-read exchange: one channel-symbol prior per read, from the other reads. For read r, the product of
+    the other reads' symbol likelihoods (results: per read, (likelihoods, offsets) of _block_bcjr) is
+    marginalized to each channel symbol of the RS symbol and multiplied into `base`, the prior all reads
+    started from (renormalized); positions outside the RS symbols keep `base`."""
+    A, blk = base.shape[1], digits.shape[1]
+    onehot = (digits[:, :, None] == np.arange(A)[None, None, :]).astype(float)        # (2^l, blk, A)
+    logm = [np.log(m + 1e-300) for m, _ in results]
+    total = np.sum(logm, axis=0)
+    rows = (starts[:, None] + np.arange(blk)[None, :]).ravel()
+    out = []
+    for lm in logm:
+        x = total - lm
+        w = np.exp(x - x.max(axis=1, keepdims=True))
+        w /= w.sum(axis=1, keepdims=True)
+        prior = base.copy()
+        prior[rows] = base[rows] * np.einsum('jq,qka->jka', w, onehot).reshape(-1, A)
+        prior[rows] /= prior[rows].sum(axis=1, keepdims=True)
+        out.append(prior)
+    return out
 
 
-# ------------------------------------------------------------------ worker pool (within one sequence)
+def symbol_digits(l, kind="dna"):
+    """(2^l, symbol length) channel symbols of every RS symbol value, most significant first."""
+    spec = _spec(kind)
+    A, blk = spec["A"], _block_len(l, kind)
+    return np.array([[(v // A ** (blk - 1 - j)) % A for j in range(blk)] for v in range(2 ** int(l))],
+                    dtype=np.int64)
+
 
 _POOL = None
 _POOL_SIZE = 0
@@ -524,19 +457,17 @@ def _run(func, tasks, pool):
 
 def symbol_probabilities(reads, K, c1, c2, check_parity_mode, Pd, Pi, Ps, codebook=None, n=None, processes=1,
                          marker_period=MARKER_PERIOD, kind="dna", l=SUPPORTED_L):
-    """Soft front end: (K + c1 + c2) x 2^l probabilities of the RS symbols given the reads.
+    """Soft front end (block detector): (K + c1 + c2) x 2^l probabilities of the RS symbols given the reads.
 
     kind: "dna" (reads are A/C/G/T strings; l = 8) or "binary" (reads are sequences of 0/1; l = 7 or 8).
-    processes > 1 runs the BCJR of each read and the block maximum likelihood of each group in a pool of that
-    many worker processes (identical results)."""
+    processes > 1 runs the BCJR of each read in a pool of that many worker processes (identical results)."""
     spec = _spec(kind)
     A, blk, p = spec["A"], _block_len(l, kind), marker_period
-    fixed, bounds, groups, tail_len = _layout(K, c1, c2, check_parity_mode, marker_period, kind, l)
+    fixed, bounds, _, tail_len = _layout(K, c1, c2, check_parity_mode, marker_period, kind, l)
     n_cw = len(fixed)
     if n is not None and int(n) != n_cw:
         raise ValueError(f"Metadata length n={n} does not match the marker-period-{p} layout ({n_cw} symbols).")
     N = K + c1 + c2
-    group_len = p * blk + len(spec["marker"])
     pd, pi, ps = float(Pd), float(Pi), float(Ps)
     reads = [_to_quat_read(r) if kind == "dna" else _to_bit_read(r) for r in reads]
     pool = _get_pool(int(processes)) if int(processes) > 1 else None
@@ -546,36 +477,21 @@ def symbol_probabilities(reads, K, c1, c2, check_parity_mode, Pd, Pi, Ps, codebo
         if f >= 0:
             priors[i] = 0.0
             priors[i, f] = 1.0
-    first = _run(_bcjr_task, [(r, n_cw, priors, fixed, pd, ps, pi, bounds, A) for r in reads], pool)
-    ss = _product_over_reads([a for a, _ in first])
-    second = _run(_bcjr_task, [(r, n_cw, ss, fixed, pd, ps, pi, bounds, A) for r in reads], pool)
-    ss2 = _product_over_reads([a for a, _ in second])
-    segs = [_segments(r, bounds, offs) for r, (_, offs) in zip(reads, second)]
-
-    tasks = []
-    for j in range(groups):
-        data, starts = _csr([s[j] for s in segs])
-        tasks.append((data, starts, ss2[j * group_len:j * group_len + p * blk], pd, ps, pi, None,
-                      spec["marker"], p, blk, A))
-    data, starts = _csr([s[groups] for s in segs])
-    tail_apps = ss2[n_cw - tail_len:]
-    if check_parity_mode == "protected":
-        tasks.append((data, starts, tail_apps, pd, ps, pi, _codebook_array(codebook, kind, l), None, 1, blk, A))
-    else:
-        tasks.append((data, starts, tail_apps, pd, ps, pi, None, np.zeros(0, dtype=np.int64),
-                      tail_len // blk, blk, A))
-    results = _run(_group_task, tasks, pool)
-
-    prs = np.zeros((N, 2 ** int(l)))
-    for j in range(groups):
-        for b in range(p):
-            prs[p * j + b] = results[j][b]
-    tail = results[groups]
-    if check_parity_mode == "protected":
-        prs[N - 1] = tail[0]
-    else:
-        for i, row in enumerate(tail):
-            prs[p * groups + i] = row
+    protected = check_parity_mode == "protected"
+    n_rs = N - 1 if protected else N                      # RS symbols carried in the stream
+    starts = np.ascontiguousarray(np.flatnonzero(fixed < 0)[:n_rs * blk:blk])
+    digits = symbol_digits(l, kind)
+    res = _run(_block_task, [(r, n_cw, priors, fixed, pd, ps, pi, bounds, A, starts, digits) for r in reads], pool)
+    if len(reads) > 1:                                    # exchange between reads (module docstring)
+        res = _run(_block_task, [(r, n_cw, pr, fixed, pd, ps, pi, bounds, A, starts, digits)
+                                 for r, pr in zip(reads, _exchange_priors(res, priors, starts, digits))], pool)
+    prs = _product_over_reads([m for m, _ in res])
+    if protected:
+        segs = [_segments(r, bounds, offs)[-1] for r, (_, offs) in zip(reads, res)]
+        data, seg_starts = _csr(segs)
+        check = _codebook_ml(data, seg_starts, np.full((tail_len, A), 1.0 / A),
+                             _codebook_array(codebook, kind, l), pd, ps, pi, A)
+        prs = np.vstack([prs, check[None, :] / check.sum()])
     return prs
 
 

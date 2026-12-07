@@ -51,7 +51,7 @@ def MGCP_Decode_Binary_p1(y, n, l, N, K, c1, c2, q, maxSize, P0, Pd, Pi, Ps, cod
                 Xhat = list(rsEncoder.encode(Uhat))
                 non_erasure_idx = [i for i, val in enumerate(erasure_pattern) if val != 1]
                 mismatches = sum(Xhat[i] != Y[i] for i in non_erasure_idx)
-                if mismatches > (c1 + c2) // 2:
+                if mismatches > (rsDecoder.nsym - len(ones_positions)) // 2:
                     errs = -1
                 if Xhat[K + c1 : K + c1 + c2] == Par and errs != -1:
                     uhat_blocks = decimal_to_binary_blocks(Uhat, l)
@@ -100,7 +100,7 @@ def MGCP_Decode_Binary_p1(y, n, l, N, K, c1, c2, q, maxSize, P0, Pd, Pi, Ps, cod
 
                 non_erasure_idx = [i for i, val in enumerate(erasure_pattern) if val != 1]
                 mismatches = sum(Xhat[i] != Y[i] for i in non_erasure_idx)
-                if mismatches > c1 // 2:
+                if mismatches > (rsDecoder.nsym - len(ones_positions)) // 2:
                     errs = -1
 
                 if Xhat[K + c1 : K + c1 + c2] == Par and errs != -1:
@@ -429,8 +429,9 @@ def check_pattern(yE, d, K, c1, c2, l, q, Par, rsDecoder, rsEncoder, N):
             if Uhat:                
                 Xhat = list(rsEncoder.encode(Uhat))
                 
-                mismatches = sum(Xhat[i] != Y[i] for i in non_zero_positions)
-                if mismatches > c1 // 2:
+                erased = set(non_zero_positions)
+                mismatches = sum(1 for i in range(len(Y)) if i not in erased and Xhat[i] != Y[i])
+                if mismatches > (rsDecoder.nsym - len(non_zero_positions)) // 2:
                     errs = -1
 
                 if Xhat[K + c1 : K + c1 + c2] == Par and errs != -1:

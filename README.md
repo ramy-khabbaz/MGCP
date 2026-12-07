@@ -198,7 +198,7 @@ When `Pd`, `Pi`, and `Ps` are not passed to the decoder, it estimates them from 
 
 #### Multi-read decoding
 
-When several noisy reads of the same DNA sequence are available, `decoding_mode="multi-read"` decodes them jointly instead of one at a time. The decoder combines soft information from all reads (a BCJR pass over the marker trellis of each read, block-wise maximum-likelihood symbol probabilities, and Chase decoding of the Reed-Solomon code), so it can recover sequences that no single read decodes on its own.
+When several noisy reads of the same DNA sequence are available, `decoding_mode="multi-read"` decodes them jointly instead of one at a time. The decoder combines soft information from all reads (a BCJR pass over the marker trellis of each read giving the likelihood of every value of every Reed-Solomon symbol, and Chase decoding of the Reed-Solomon code), so it can recover sequences that no single read decodes on its own.
 
 ```python
 from mgcp.dna import encode, decode

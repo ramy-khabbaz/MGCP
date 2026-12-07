@@ -65,7 +65,7 @@ def MGCP_Decode_DNA_p2(y, n, l, N, K, c1, c2, q, maxSize, marker_period, P0, Pd,
                 Xhat = list(rsEncoder.encode(Uhat))
                 non_erasure_idx = [i for i, val in enumerate(erasure_pattern) if val != 1]
                 mismatches = sum(Xhat[i] != Y[i] for i in non_erasure_idx)
-                if mismatches > (c1 + c2) // 2:
+                if mismatches > (rsDecoder.nsym - len(ones_positions)) // 2:
                     errs = -1
                 if Xhat[K + c1 : K + c1 + c2] == Par and errs != -1:
                     uhat_blocks = decimal_to_binary_blocks(Uhat, l)
@@ -121,7 +121,7 @@ def MGCP_Decode_DNA_p2(y, n, l, N, K, c1, c2, q, maxSize, marker_period, P0, Pd,
 
                 non_erasure_idx = [i for i, val in enumerate(erasure_pattern) if val != 1]
                 mismatches = sum(Xhat[i] != Y[i] for i in non_erasure_idx)
-                if mismatches > c1 // 2:
+                if mismatches > (rsDecoder.nsym - len(ones_positions)) // 2:
                     errs = -1
 
                 if Xhat[K + c1 : K + c1 + c2] == Par and errs != -1:
@@ -558,7 +558,7 @@ def check_pattern(yE, d, K, c1, c2, l, q, Par, rsDecoder, rsEncoder, flag, N,num
 
                 non_erasure_idx = [i for i, val in enumerate(erasure_pattern) if val != 1]
                 mismatches = sum(Xhat[i] != Y[i] for i in non_erasure_idx)
-                if mismatches > c1 // 2:
+                if mismatches > (rsDecoder.nsym - len(ones_positions)) // 2:
                     errs = -1
 
                 if Xhat[K + c1 : K + c1 + c2] == Par and errs != -1:

@@ -29,7 +29,7 @@ def _process_chunk(args):
                                    check_parities_count=check_parities_count)
         noisy = binary_channel(encoded, Pd, Pi, Ps)
         start = time.perf_counter()
-        decoded = decode_binary(noisy, meta, decoding_depths=decoding_depths, soft_fallback=soft_fallback)
+        decoded = decode_binary(noisy, meta, Pd=Pd, Pi=Pi, Ps=Ps, decoding_depths=decoding_depths, soft_fallback=soft_fallback)
         decoding_time += time.perf_counter() - start
 
         if decoded == u:
