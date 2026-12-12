@@ -466,6 +466,11 @@ def _decode_row(args):
     return row_idx, message
 
 def Outer_Decode(decoded_binary_matrix, l, C, n_workers=None, show_progress=True):
+    if C == 0:
+      if np.any(decoded_binary_matrix == -1):
+          return None
+      return decoded_binary_matrix.astype(np.uint8, copy=True)
+  
     M, k_total = decoded_binary_matrix.shape
     num_blocks = k_total // l
 
